@@ -11,9 +11,37 @@
 //!   piece 개수만큼만 걸린다. piece 안에서는 버퍼별 줄바꿈 색인
 //!   ([`LineIndex`])으로 찾아서 거대한 piece도 처음부터 훑지 않는다.
 
-use std::ops::Range;
+use std::ops::{Deref, Range};
 
 use super::line_index::{LineIndex, count_newlines};
+#[cfg(unix)]
+use super::mapped::Mapping;
+
+/// 원본 내용: 읽어 들인 바이트, 또는 메모리에 연결한 파일 (큰 UTF-8 파일).
+#[derive(Debug)]
+enum Original {
+    Owned(Vec<u8>),
+    #[cfg(unix)]
+    Mapped(Mapping),
+}
+
+impl Default for Original {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl Deref for Original {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            #[cfg(unix)]
+            Self::Mapped(map) => map,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Source {
@@ -32,7 +60,7 @@ struct Piece {
 
 #[derive(Debug, Default)]
 pub struct Buffer {
-    original: Vec<u8>,
+    original: Original,
     added: Vec<u8>,
     original_lines: LineIndex,
     added_lines: LineIndex,
@@ -88,6 +116,18 @@ impl Buffer {
 
     /// 파일 내용으로 버퍼를 만든다. 내용은 복사하지 않고 소유권만 넘겨받는다.
     pub fn from_bytes(original: Vec<u8>) -> Self {
+        Self::from_original(Original::Owned(original))
+    }
+
+    /// 메모리에 연결한 파일 내용으로 버퍼를 만든다. 복사하지 않는다.
+    /// 내용은 유효한 UTF-8이어야 한다.
+    #[cfg(unix)]
+    pub fn from_mapping(map: Mapping) -> Self {
+        debug_assert!(std::str::from_utf8(&map).is_ok());
+        Self::from_original(Original::Mapped(map))
+    }
+
+    fn from_original(original: Original) -> Self {
         let len = original.len();
         let original_lines = LineIndex::new(&original);
         let newlines = original_lines.rank(&original, len);
@@ -131,6 +171,15 @@ impl Buffer {
     /// `i`번째 piece가 시작하는 (문서 위치, 앞선 줄바꿈 수).
     fn piece_start(&self, i: usize) -> (usize, usize) {
         if i == 0 { (0, 0) } else { self.ends[i - 1] }
+    }
+
+    /// 원본을 메모리에 연결해 두었는지 (진단·시험용).
+    pub fn is_mapped(&self) -> bool {
+        #[cfg(unix)]
+        if let Original::Mapped(_) = self.original {
+            return true;
+        }
+        false
     }
 
     /// 문서 전체 바이트 길이.

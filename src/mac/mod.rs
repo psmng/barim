@@ -6,6 +6,7 @@ mod document;
 mod editor_view;
 mod find_panel;
 mod line_numbers;
+mod mapper;
 mod menu;
 mod recent_menu;
 mod widths;

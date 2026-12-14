@@ -7,6 +7,26 @@ use std::path::{Path, PathBuf};
 use super::Buffer;
 use super::encoding::{self, Codec, Encoding};
 
+/// 큰 파일을 복사 없이 여는 방법. 플랫폼이 준다 (맥: APFS 복제본을 메모리에 연결).
+pub trait Mapper {
+    /// `path`의 지금 내용을 연결해 돌려준다. 할 수 없으면 None (그때는 보통처럼 읽는다).
+    #[cfg(unix)]
+    fn snapshot(&self, path: &Path) -> Option<super::mapped::Mapping>;
+}
+
+/// 늘 보통처럼 읽는다.
+pub struct NoMapper;
+
+impl Mapper for NoMapper {
+    #[cfg(unix)]
+    fn snapshot(&self, _path: &Path) -> Option<super::mapped::Mapping> {
+        None
+    }
+}
+
+/// 이보다 작은 파일은 그냥 읽는다 (복제·연결하는 수고가 더 크다).
+pub const MAP_MIN_BYTES: u64 = 1 << 20;
+
 pub struct Loaded {
     pub buffer: Buffer,
     /// 읽은 인코딩. 저장할 때 같은 인코딩으로 쓴다.
@@ -18,8 +38,54 @@ pub struct Loaded {
 /// `forced`가 없으면 인코딩을 알아낸다. 알아낸 인코딩으로 못 읽으면
 /// ISO 8859-1로 읽는다 (어떤 바이트도 그대로 읽고 그대로 저장되므로 잃는 것이 없다).
 /// `forced`로 못 읽으면 InvalidData 오류.
-pub fn load(path: &Path, forced: Option<Encoding>, codec: &dyn Codec) -> io::Result<Loaded> {
-    let bytes = fs::read(path)?;
+///
+/// [`MAP_MIN_BYTES`] 이상인 UTF-8 파일은 `mapper`로 메모리에 연결해 복사 없이 연다.
+pub fn load(
+    path: &Path,
+    forced: Option<Encoding>,
+    codec: &dyn Codec,
+    mapper: &dyn Mapper,
+) -> io::Result<Loaded> {
+    #[cfg(unix)]
+    if fs::metadata(path)?.len() >= MAP_MIN_BYTES
+        && let Some(map) = mapper.snapshot(path)
+    {
+        return load_mapped(map, forced, codec);
+    }
+    #[cfg(not(unix))]
+    let _ = mapper;
+    load_bytes(fs::read(path)?, forced, codec)
+}
+
+/// 연결한 파일이 UTF-8이면 그대로 버퍼로, 아니면 복사해서 보통처럼 읽는다.
+#[cfg(unix)]
+fn load_mapped(
+    map: super::mapped::Mapping,
+    forced: Option<Encoding>,
+    codec: &dyn Codec,
+) -> io::Result<Loaded> {
+    let encoding = forced.or_else(|| Encoding::detect_marked(&map));
+    let skip = match encoding {
+        None | Some(Encoding::Utf8) => Some(0),
+        Some(Encoding::Utf8Bom) => Some(if map.starts_with(encoding::UTF8_BOM) {
+            encoding::UTF8_BOM.len()
+        } else {
+            0
+        }),
+        _ => None,
+    };
+    if let Some(skip) = skip
+        && std::str::from_utf8(&map[skip..]).is_ok()
+    {
+        return Ok(Loaded {
+            buffer: Buffer::from_mapping(map.skip(skip)),
+            encoding: encoding.unwrap_or(Encoding::Utf8),
+        });
+    }
+    load_bytes(map.to_vec(), forced, codec)
+}
+
+fn load_bytes(bytes: Vec<u8>, forced: Option<Encoding>, codec: &dyn Codec) -> io::Result<Loaded> {
     // 대부분인 UTF-8은 한 번만 훑고 복사 없이 넘긴다.
     let (bytes, guess) = match forced.or_else(|| Encoding::detect_marked(&bytes)) {
         Some(encoding) => (bytes, encoding),
@@ -142,7 +208,7 @@ mod tests {
         let dir = temp_dir("roundtrip");
         let path = dir.join("a.txt");
         fs::write(&path, "첫 줄\r\n둘째 줄\r\n").unwrap();
-        let mut loaded = load(&path, None, &FakeCodec).unwrap();
+        let mut loaded = load(&path, None, &FakeCodec, &NoMapper).unwrap();
         assert_eq!(loaded.encoding, Encoding::Utf8);
         loaded.buffer.insert(0, "맨 앞 ");
         let end = loaded.buffer.len();
@@ -163,7 +229,7 @@ mod tests {
         let path = dir.join("b.txt");
         let bytes = b"ok \x80\xff end".to_vec();
         fs::write(&path, &bytes).unwrap();
-        let loaded = load(&path, None, &FakeCodec).unwrap();
+        let loaded = load(&path, None, &FakeCodec, &NoMapper).unwrap();
         assert_eq!(loaded.encoding, Encoding::Latin1);
         assert_eq!(loaded.buffer.text(), "ok \u{80}\u{ff} end");
         save(&path, &loaded.buffer, loaded.encoding, &FakeCodec).unwrap();
@@ -176,7 +242,7 @@ mod tests {
         let dir = temp_dir("cp949");
         let path = dir.join("k.txt");
         fs::write(&path, b"\xC7\xD1 a").unwrap();
-        let mut loaded = load(&path, None, &FakeCodec).unwrap();
+        let mut loaded = load(&path, None, &FakeCodec, &NoMapper).unwrap();
         assert_eq!(loaded.encoding, Encoding::Cp949);
         assert_eq!(loaded.buffer.text(), "한 a");
         loaded.buffer.insert(0, "가");
@@ -203,7 +269,7 @@ mod tests {
             Encoding::detect(&fs::read(&path).unwrap()),
             Encoding::ShiftJis
         );
-        let loaded = load(&path, None, &FakeCodec).unwrap();
+        let loaded = load(&path, None, &FakeCodec, &NoMapper).unwrap();
         assert_eq!(loaded.encoding, Encoding::Cp949);
         assert_eq!(loaded.buffer.text(), "뷁 뷁");
         fs::remove_dir_all(&dir).unwrap();
@@ -214,9 +280,11 @@ mod tests {
         let dir = temp_dir("forced");
         let path = dir.join("f.txt");
         fs::write(&path, b"\xC7\xD1").unwrap();
-        let loaded = load(&path, Some(Encoding::Latin1), &FakeCodec).unwrap();
+        let loaded = load(&path, Some(Encoding::Latin1), &FakeCodec, &NoMapper).unwrap();
         assert_eq!(loaded.buffer.text(), "\u{c7}\u{d1}");
-        let err = load(&path, Some(Encoding::Utf8), &FakeCodec).err().unwrap();
+        let err = load(&path, Some(Encoding::Utf8), &FakeCodec, &NoMapper)
+            .err()
+            .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -226,7 +294,7 @@ mod tests {
         let dir = temp_dir("bom");
         let path = dir.join("bom.txt");
         fs::write(&path, b"\xEF\xBB\xBFhi").unwrap();
-        let loaded = load(&path, None, &FakeCodec).unwrap();
+        let loaded = load(&path, None, &FakeCodec, &NoMapper).unwrap();
         assert_eq!(loaded.encoding, Encoding::Utf8Bom);
         assert_eq!(loaded.buffer.text(), "hi");
         save(&path, &loaded.buffer, loaded.encoding, &FakeCodec).unwrap();
@@ -272,5 +340,73 @@ mod tests {
         save(&path, &buffer, Encoding::Utf8, &FakeCodec).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "새 파일");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 시험용: 복제 없이 원본 파일을 바로 연결한다.
+    struct DirectMapper;
+
+    impl Mapper for DirectMapper {
+        fn snapshot(&self, path: &Path) -> Option<crate::text::mapped::Mapping> {
+            crate::text::mapped::Mapping::map(&File::open(path).ok()?).ok()
+        }
+    }
+
+    #[test]
+    fn large_utf8_files_are_mapped_and_others_read_normally() {
+        let dir = temp_dir("mapped");
+        let body = "한글 줄 abc\n".repeat((MAP_MIN_BYTES as usize) / 14 + 1);
+        // (이름, 내용, 지정한 인코딩, 읽힌 인코딩, 연결했는지)
+        type Case = (&'static str, Vec<u8>, Option<Encoding>, Encoding, bool);
+        let cases: [Case; 5] = [
+            (
+                "utf8",
+                body.clone().into_bytes(),
+                None,
+                Encoding::Utf8,
+                true,
+            ),
+            (
+                "bom",
+                [&[0xEF, 0xBB, 0xBF][..], body.as_bytes()].concat(),
+                None,
+                Encoding::Utf8Bom,
+                true,
+            ),
+            // 맨 끝에 잘못된 바이트 → 연결은 버리고 보통처럼 (CP949 판별 실패 → Latin-1)
+            (
+                "broken",
+                [body.as_bytes(), &[0xFF]].concat(),
+                None,
+                Encoding::Latin1,
+                false,
+            ),
+            (
+                "forced",
+                body.clone().into_bytes(),
+                Some(Encoding::Latin1),
+                Encoding::Latin1,
+                false,
+            ),
+            ("small", b"tiny".to_vec(), None, Encoding::Utf8, false),
+        ];
+        for (name, bytes, forced, expected, mapped) in cases {
+            let path = dir.join(name);
+            fs::write(&path, &bytes).unwrap();
+            let loaded = load(&path, forced, &FakeCodec, &DirectMapper).unwrap();
+            assert_eq!(loaded.encoding, expected, "{name}");
+            assert_eq!(loaded.buffer.is_mapped(), mapped, "{name}");
+            if mapped {
+                assert_eq!(loaded.buffer.text(), body, "{name}");
+                // 연결한 채로 편집하고 같은 인코딩으로 저장하면 원래 바이트 + 편집.
+                let mut buffer = loaded.buffer;
+                buffer.insert(0, "x");
+                save(&path, &buffer, expected, &FakeCodec).unwrap();
+                let mut want = bytes.clone();
+                let at = if expected == Encoding::Utf8Bom { 3 } else { 0 };
+                want.insert(at, b'x');
+                assert_eq!(fs::read(&path).unwrap(), want, "{name}");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

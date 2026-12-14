@@ -8,6 +8,8 @@ pub mod highlight;
 mod history;
 pub mod layout;
 mod line_index;
+#[cfg(unix)]
+pub mod mapped;
 pub mod search;
 
 pub use buffer::Buffer;
