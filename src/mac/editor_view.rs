@@ -71,6 +71,8 @@ pub struct Ivars {
     content_width: Cell<f64>,
     /// ⌥-드래그 박스 선택을 시작한 (줄, 칸). 박스 선택 중이 아니면 없다.
     box_anchor: Cell<Option<(usize, usize)>>,
+    /// ⌘-클릭으로 커서를 없앴으면 이어지는 드래그는 무시한다.
+    ignore_drag: Cell<bool>,
 }
 
 define_class!(
@@ -123,6 +125,7 @@ define_class!(
             let flags = event.modifierFlags();
             let clicks = event.clickCount();
             self.ivars().box_anchor.set(None);
+            self.ivars().ignore_drag.set(false);
             // ⌥-클릭/드래그: 박스(열) 선택.
             if flags.contains(NSEventModifierFlags::Option) && clicks == 1 {
                 let at = self.column_at_event(event);
@@ -132,7 +135,10 @@ define_class!(
             let offset = self.offset_at_event(event);
             // ⌘-클릭: 커서 하나 더 (있던 자리면 없앰).
             if flags.contains(NSEventModifierFlags::Command) && clicks == 1 {
-                return self.change(false, |e| e.add_cursor(offset));
+                let mut added = true;
+                self.change(false, |e| added = e.add_cursor(offset));
+                self.ivars().ignore_drag.set(!added);
+                return;
             }
             let extend = flags.contains(NSEventModifierFlags::Shift);
             self.change(false, |e| match clicks {
@@ -144,6 +150,9 @@ define_class!(
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
+            if self.ivars().ignore_drag.get() {
+                return;
+            }
             self.autoscroll(event);
             if let Some(anchor) = self.ivars().box_anchor.get() {
                 let at = self.column_at_event(event);
@@ -368,6 +377,7 @@ impl EditorView {
             char_width,
             content_width: Cell::new(0.0),
             box_anchor: Cell::new(None),
+            ignore_drag: Cell::new(false),
         };
         let this = Self::alloc(mtm).set_ivars(ivars);
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(100.0, 100.0));

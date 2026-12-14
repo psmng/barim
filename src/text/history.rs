@@ -235,18 +235,20 @@ impl History {
 /// 이어지는 편집 묶음 `next`를 앞 묶음 `last`에 합칠 수 있으면 합치고 true.
 /// 커서마다 하나씩, 같은 개수일 때만 짝지어 합친다. `next`의 위치는 `last`를 적용한
 /// 뒤 문서 기준이므로, 앞 편집들이 늘리거나 줄인 만큼 빼서 `last` 기준으로 옮긴다.
+/// 커서가 수십만 개여도 글자를 복사하지 않도록, 먼저 모두 합칠 수 있는지 본 뒤 합친다.
 fn merge_batch(last: &mut [Edit], next: &[Edit], kind: Kind) -> bool {
     if last.len() != next.len() {
         return false;
     }
-    if let ([last], [next]) = (&mut *last, next) {
-        return merge(last, next, kind);
-    }
-    let mut merged = last.to_vec();
+    // 1) `next`를 `last` 기준 위치로 옮기며 모두 합칠 수 있는지, 합친 뒤에도
+    //    서로 겹치지 않는지 본다.
+    let mut moved = Vec::with_capacity(next.len());
     let mut grown = 0isize;
     // 앞 편집이 끝난 자리 (last를 적용한 뒤 문서 기준).
     let mut prev_end = 0;
-    for (m, n) in merged.iter_mut().zip(next) {
+    // 합친 앞 편집이 끝나는 자리 (last를 적용하기 전 문서 기준).
+    let mut prev_span_end = 0;
+    for (m, n) in last.iter().zip(next) {
         if n.offset < prev_end {
             return false;
         }
@@ -255,62 +257,72 @@ fn merge_batch(last: &mut [Edit], next: &[Edit], kind: Kind) -> bool {
             return false;
         };
         grown += m.inserted.len() as isize - m.deleted.len() as isize;
-        let moved = Edit {
-            offset,
-            ..n.clone()
+        let Some((start, deleted)) = merged_span(m, n, offset, kind) else {
+            return false;
         };
-        if !merge(m, &moved, kind) {
+        if start < prev_span_end {
             return false;
         }
+        prev_span_end = start + deleted;
+        moved.push(offset);
     }
-    // 합친 결과도 서로 겹치지 않고 앞에서 뒤 순서여야 한다.
-    if merged
-        .windows(2)
-        .any(|w| w[0].offset + w[0].deleted.len() > w[1].offset)
-    {
-        return false;
+    // 2) 합친다.
+    for ((m, n), offset) in last.iter_mut().zip(next).zip(moved) {
+        merge(m, n, offset, kind);
     }
-    last.clone_from_slice(&merged);
     true
 }
 
-/// `next`를 `last`에 이어 붙일 수 있으면 붙이고 true.
-fn merge(last: &mut Edit, next: &Edit, kind: Kind) -> bool {
+/// `next`(위치는 `offset`으로 옮긴 것)를 `last`에 이어 붙일 수 있으면,
+/// 합친 편집의 (위치, 지운 길이).
+fn merged_span(last: &Edit, next: &Edit, offset: usize, kind: Kind) -> Option<(usize, usize)> {
+    let total = last.deleted.len() + next.deleted.len();
     match kind {
-        Kind::Typing
-            if next.deleted.is_empty() && next.offset == last.offset + last.inserted.len() =>
-        {
-            last.inserted.push_str(&next.inserted);
-            true
+        Kind::Typing if next.deleted.is_empty() && offset == last.offset + last.inserted.len() => {
+            Some((last.offset, last.deleted.len()))
         }
         // 방금 친 글자의 끝부분을 고쳐 쓰는 경우 (입력기가 "ㅎ"을 "하"로 바꿈).
         Kind::Typing
-            if next.offset >= last.offset
-                && next.offset + next.deleted.len() == last.offset + last.inserted.len()
+            if offset >= last.offset
+                && offset + next.deleted.len() == last.offset + last.inserted.len()
                 && last.inserted.ends_with(next.deleted.as_str()) =>
         {
-            let keep = last.inserted.len() - next.deleted.len();
-            last.inserted.truncate(keep);
-            last.inserted.push_str(&next.inserted);
-            true
+            Some((last.offset, last.deleted.len()))
         }
         Kind::DeleteBackward
             if next.inserted.is_empty()
                 && last.inserted.is_empty()
-                && next.offset + next.deleted.len() == last.offset =>
+                && offset + next.deleted.len() == last.offset =>
         {
-            last.deleted.insert_str(0, &next.deleted);
-            last.offset = next.offset;
-            true
+            Some((offset, total))
         }
         Kind::DeleteForward
-            if next.inserted.is_empty()
-                && last.inserted.is_empty()
-                && next.offset == last.offset =>
+            if next.inserted.is_empty() && last.inserted.is_empty() && offset == last.offset =>
         {
-            last.deleted.push_str(&next.deleted);
-            true
+            Some((last.offset, total))
         }
-        _ => false,
+        _ => None,
     }
+}
+
+/// `next`(위치는 `offset`)를 `last`에 이어 붙일 수 있으면 붙이고 true.
+fn merge(last: &mut Edit, next: &Edit, offset: usize, kind: Kind) -> bool {
+    if merged_span(last, next, offset, kind).is_none() {
+        return false;
+    }
+    match kind {
+        Kind::Typing => {
+            // 이어 친 글자면 덧붙이고, 고쳐 쓴 것이면 끝부분을 바꾼다.
+            let keep = last.inserted.len() - next.deleted.len();
+            last.inserted.truncate(keep);
+            last.inserted.push_str(&next.inserted);
+        }
+        Kind::DeleteBackward => {
+            last.deleted.insert_str(0, &next.deleted);
+            last.offset = offset;
+        }
+        Kind::DeleteForward => last.deleted.push_str(&next.deleted),
+        Kind::Other => unreachable!("묶지 않는 편집"),
+    }
+    true
 }

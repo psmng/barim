@@ -380,8 +380,8 @@ impl Editor {
     }
 
     /// `offset`에 커서를 하나 더 둔다 (⌘-클릭). 그 자리에 이미 커서가 있으면
-    /// 그 커서를 없앤다. 다만 마지막 하나는 남긴다.
-    pub fn add_cursor(&mut self, offset: usize) {
+    /// 그 커서를 없앤다. 다만 마지막 하나는 남긴다. 없앴으면 false.
+    pub fn add_cursor(&mut self, offset: usize) -> bool {
         let offset = self.clamp_to_boundary(offset);
         if self.sels.len() > 1
             && let Some(i) = self
@@ -394,11 +394,12 @@ impl Editor {
                 self.primary -= 1;
             }
             self.primary = self.primary.min(self.sels.len() - 1);
-            return;
+            return false;
         }
         self.sels.push(Selection::cursor(offset));
         self.primary = self.sels.len() - 1;
         self.normalize();
+        true
     }
 
     /// 박스(열) 선택: (줄, 칸) `anchor`에서 `head`까지, 줄마다 두 칸 사이를 선택한다.
@@ -406,18 +407,17 @@ impl Editor {
     pub fn select_box(&mut self, anchor: (usize, usize), head: (usize, usize)) {
         let last = self.buffer.line_count() - 1;
         let (from, to) = (anchor.0.min(last), head.0.min(last));
-        self.sels = (from.min(to)..=from.max(to))
-            .map(|line| {
-                let start = self.buffer.line_start(line);
-                let text = self.buffer.line(line);
-                let text = text.strip_suffix('\r').unwrap_or(&text);
-                Selection {
+        let mut sels = Vec::with_capacity(from.abs_diff(to) + 1);
+        self.buffer
+            .for_each_line(from.min(to)..from.max(to) + 1, |start, text| {
+                let text = text.strip_suffix('\r').unwrap_or(text);
+                sels.push(Selection {
                     anchor: start + byte_at_column(text, anchor.1),
                     head: start + byte_at_column(text, head.1),
                     goal: Some(head.1),
-                }
-            })
-            .collect();
+                });
+            });
+        self.sels = sels;
         self.primary = if to >= from { self.sels.len() - 1 } else { 0 };
     }
 
@@ -767,8 +767,11 @@ impl Editor {
         let text = normalize_newlines(text, self.newline);
         let before = self.cursors();
         if self.sels.len() > 1 {
-            let body = text.strip_suffix(self.newline).unwrap_or(&text);
-            let lines: Vec<&str> = body.split(self.newline).collect();
+            // 끝 줄바꿈은 줄 하나로 세거나(박스 마지막 줄이 빈 경우), 붙은 것으로 본다.
+            let mut lines: Vec<&str> = text.split(self.newline).collect();
+            if lines.len() == self.sels.len() + 1 && lines.last() == Some(&"") {
+                lines.pop();
+            }
             if lines.len() == self.sels.len() {
                 let edits = self
                     .sels
@@ -854,9 +857,11 @@ impl Editor {
         self.insert(self.newline);
     }
 
-    /// 선택마다, 비어 있지 않으면 그 선택을, 커서면 `motion` 방향으로 늘린 범위를 지운다.
+    /// 선택이 하나라도 있으면 선택들만 지우고 (박스 선택의 짧은 줄에 있는 빈 커서는
+    /// 그대로 둔다), 모두 커서면 커서마다 `motion` 방향으로 늘린 범위를 지운다.
     fn delete_with(&mut self, motion: Motion) {
-        let kind = if self.has_selection() {
+        let selected = self.has_selection();
+        let kind = if selected {
             Kind::Other
         } else {
             match motion {
@@ -869,10 +874,10 @@ impl Editor {
             .sels
             .iter()
             .map(|&s| {
-                let range = if s.is_empty() {
-                    self.moved(s, motion, true).range()
-                } else {
+                let range = if selected {
                     s.range()
+                } else {
+                    self.moved(s, motion, true).range()
                 };
                 (range, "")
             })
@@ -1369,7 +1374,7 @@ mod tests {
         e.set_cursor(1, false);
         e.add_cursor(3);
         e.add_cursor(5);
-        e.add_cursor(3); // 이미 있으면 없앤다
+        assert!(!e.add_cursor(3)); // 이미 있으면 없앤다
         assert_eq!(heads(&e), [1, 5]);
         assert_eq!(e.head(), 5);
         e.cancel();
@@ -1393,6 +1398,34 @@ mod tests {
         // 줄 수가 커서 수와 같으니 한 줄씩 되돌려 넣는다.
         e.paste(&copied);
         assert_eq!(e.buffer().text(), "abcd\nef\r\nghij");
+    }
+
+    /// 박스에 짧은 줄·빈 줄이 끼어도 지우기는 박스 안만, 붙이기는 줄마다.
+    #[test]
+    fn box_with_short_and_empty_rows_round_trips() {
+        let original = "apple\nbanana\nab\n\ncherry";
+        for key in ["backspace", "delete", "cut"] {
+            let mut e = editor(original);
+            e.select_box((0, 1), (4, 5));
+            let copied = e.selected_text();
+            assert_eq!(copied, "pple\nanan\nb\n\nherr");
+            match key {
+                "backspace" => e.delete_backward(),
+                "delete" => e.delete_forward(),
+                _ => e.paste(""),
+            }
+            assert_eq!(e.buffer().text(), "a\nba\na\n\ncy", "{key}");
+            e.paste(&copied);
+            assert_eq!(e.buffer().text(), original, "{key}");
+        }
+        // 마지막 줄이 짧아 복사한 글이 줄바꿈으로 끝나는 경우.
+        let mut e = editor("apple\nbanana\na");
+        e.select_box((0, 1), (2, 5));
+        let copied = e.selected_text();
+        assert_eq!(copied, "pple\nanan\n");
+        e.paste("");
+        e.paste(&copied);
+        assert_eq!(e.buffer().text(), "apple\nbanana\na");
     }
 
     #[test]
@@ -1506,7 +1539,9 @@ mod tests {
                 0 => e.insert(["x", "한", "\n", "ab"][rand(4)]),
                 1 => e.delete_backward(),
                 2 => e.delete_forward(),
-                3 => e.add_cursor(rand(len + 1)),
+                3 => {
+                    e.add_cursor(rand(len + 1));
+                }
                 4 => e.select_box((rand(lines), rand(6)), (rand(lines), rand(6))),
                 5 => e.paste(["1\n2", "q", "a\nb\nc\n"][rand(3)]),
                 6 => e.delete_word_backward(),
