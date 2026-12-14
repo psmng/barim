@@ -6,7 +6,15 @@ description = "A super lightweight text editor for macOS"
 license = "MIT"
 publish = false
 
-[dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std", "NSString", "NSGeometry", "NSThread", "NSObject", "NSNotification",
+] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std", "objc2-core-foundation", "NSApplication", "NSResponder", "NSWindow", "NSView",
+    "NSMenu", "NSMenuItem", "NSRunningApplication", "NSGraphics",
+] }
 
 # 릴리스 빌드는 바이너리 크기와 시작 속도를 최우선으로 한다.
 [profile.release]
