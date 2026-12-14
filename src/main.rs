@@ -1,7 +1,15 @@
 //! barim: 초경량 macOS 텍스트 에디터.
-//!
-//! 0단계: 프로젝트 골격만 있다. UI 백엔드는 1단계에서 결정 후 추가한다.
 
+#[cfg(target_os = "macos")]
+mod mac;
+
+#[cfg(target_os = "macos")]
 fn main() {
-    println!("barim {}", env!("CARGO_PKG_VERSION"));
+    mac::run();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("barim은 macOS 전용입니다.");
+    std::process::exit(1);
 }
