@@ -47,4 +47,5 @@ SIGN_IDENTITY="Developer ID Application: 이름 (팀ID)" NOTARY_PROFILE=barim-no
 ## 아이콘
 
 `assets/icon.png`(1024×1024)가 원본이고 번들을 만들 때 icns로 바뀐다.
+32픽셀 이하 크기는 그림자를 뺀 `assets/icon-small.png`로 만든다.
 `scripts/make_icon.py`로 다시 만들 수 있다 (Pillow 필요).

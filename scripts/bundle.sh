@@ -45,10 +45,15 @@ printf 'APPL????' > "$APP/Contents/PkgInfo"
 ICONSET=target/release/$NAME.iconset
 rm -rf "$ICONSET"
 mkdir -p "$ICONSET"
+# 32픽셀 이하는 그림자 없는 assets/icon-small.png로 만든다 (작은 크기에서 판 밖 얼룩 방지).
+icon() { # 픽셀 크기, 파일 이름
+    src=assets/icon.png
+    [ "$1" -le 32 ] && src=assets/icon-small.png
+    sips -z "$1" "$1" "$src" --out "$ICONSET/$2" >/dev/null
+}
 for size in 16 32 128 256 512; do
-    sips -z $size $size assets/icon.png --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
-    double=$((size * 2))
-    sips -z $double $double assets/icon.png --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+    icon $size "icon_${size}x${size}.png"
+    icon $((size * 2)) "icon_${size}x${size}@2x.png"
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/$NAME.icns"
 rm -rf "$ICONSET"
