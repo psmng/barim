@@ -4,6 +4,8 @@
 //! 이어서 치는 글자나 이어서 누르는 Backspace는 한 단계로 묶어서,
 //! 실행 취소 한 번에 한 덩어리씩 되돌린다.
 
+use std::ops::Range;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edit {
     pub offset: usize,
@@ -24,13 +26,85 @@ pub enum Kind {
 /// (anchor, head)
 pub type Cursor = (usize, usize);
 
+/// 모두 바꾸기 한 번. 바꾼 곳이 수십만 개여도 가볍게, 위치 목록과 글자만 남긴다.
+/// 찾기는 ASCII 대소문자만 무시하므로 지운 글자는 모두 같은 바이트 길이다.
+#[derive(Debug)]
+pub struct Replacement {
+    /// 바꾸기 전 문서에서 일치한 곳의 시작 위치 (앞에서 뒤로).
+    pub starts: Vec<usize>,
+    /// 지운 글자. 모두 같으면 하나, 아니면 `starts` 순서대로 이어 붙인 것.
+    deleted: String,
+    deleted_len: usize,
+    pub inserted: String,
+}
+
+impl Replacement {
+    /// `removed`는 지운 글자를 차례로 이어 붙인 것 (각 `deleted_len` 바이트).
+    pub fn new(starts: Vec<usize>, removed: String, deleted_len: usize, inserted: String) -> Self {
+        let first = &removed.as_bytes()[..deleted_len.min(removed.len())];
+        let same = removed
+            .as_bytes()
+            .chunks(deleted_len.max(1))
+            .all(|c| c == first);
+        let deleted = if same {
+            removed[..first.len()].to_string()
+        } else {
+            removed
+        };
+        Self {
+            starts,
+            deleted,
+            deleted_len,
+            inserted,
+        }
+    }
+
+    fn deleted(&self, i: usize) -> &str {
+        if self.deleted.len() == self.deleted_len {
+            &self.deleted
+        } else {
+            &self.deleted[i * self.deleted_len..(i + 1) * self.deleted_len]
+        }
+    }
+
+    /// 다시 실행: 바꾸기 전 문서 기준 (구간, 넣을 글자).
+    pub fn forward(&self) -> Vec<(Range<usize>, &str)> {
+        self.starts
+            .iter()
+            .map(|&s| (s..s + self.deleted_len, self.inserted.as_str()))
+            .collect()
+    }
+
+    /// 실행 취소: 바꾼 뒤 문서 기준 (구간, 되돌릴 글자).
+    pub fn backward(&self) -> Vec<(Range<usize>, &str)> {
+        let (ins, del) = (self.inserted.len(), self.deleted_len);
+        self.starts
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| {
+                // 앞의 i곳이 각각 ins - del 만큼 늘거나 줄었다.
+                let start = s + i * ins - i * del;
+                (start..start + ins, self.deleted(i))
+            })
+            .collect()
+    }
+}
+
+/// 한 단계에서 바뀐 내용.
+#[derive(Debug)]
+pub enum Change {
+    /// 적용한 순서대로의 편집 (타이핑 등).
+    Edits(Vec<Edit>),
+    Replace(Replacement),
+}
+
 #[derive(Debug)]
 pub struct Step {
     id: u64,
     kind: Kind,
     /// 더는 뒤에 이어 붙이지 않는다 (저장 직후 등).
     sealed: bool,
-    pub edits: Vec<Edit>,
+    pub change: Change,
     pub before: Cursor,
     pub after: Cursor,
 }
@@ -77,8 +151,9 @@ impl History {
             && kind != Kind::Other
             && top.kind == kind
             && top.after == before
+            && let Change::Edits(edits) = &mut top.change
             && merge(
-                top.edits.last_mut().expect("단계에는 편집이 하나 이상"),
+                edits.last_mut().expect("단계에는 편집이 하나 이상"),
                 &edit,
                 kind,
             )
@@ -91,15 +166,15 @@ impl History {
             id: self.next_id,
             kind,
             sealed: false,
-            edits: vec![edit],
+            change: Change::Edits(vec![edit]),
             before,
             after,
         });
     }
 
-    /// 여러 편집을 한 단계로 기록한다 (모두 바꾸기). `edits`는 적용한 순서대로.
-    pub fn record_group(&mut self, edits: Vec<Edit>, before: Cursor, after: Cursor) {
-        if edits.is_empty() {
+    /// 모두 바꾸기를 한 단계로 기록한다.
+    pub fn record_replace(&mut self, replacement: Replacement, before: Cursor, after: Cursor) {
+        if replacement.starts.is_empty() {
             return;
         }
         self.redo.clear();
@@ -108,7 +183,7 @@ impl History {
             id: self.next_id,
             kind: Kind::Other,
             sealed: true,
-            edits,
+            change: Change::Replace(replacement),
             before,
             after,
         });

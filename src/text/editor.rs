@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 use super::Buffer;
-use super::history::{Edit, History, Kind};
+use super::history::{Change, Edit, History, Kind, Replacement};
 use super::layout::{byte_at_column, column_at};
 use super::search::Searcher;
 
@@ -118,9 +118,16 @@ impl Editor {
         let Some(step) = self.history.pop_undo() else {
             return;
         };
-        for e in step.edits.iter().rev() {
-            self.buffer.delete(e.offset..e.offset + e.inserted.len());
-            self.buffer.insert(e.offset, &e.deleted);
+        match &step.change {
+            Change::Edits(edits) => {
+                for e in edits.iter().rev() {
+                    self.buffer.delete(e.offset..e.offset + e.inserted.len());
+                    self.buffer.insert(e.offset, &e.deleted);
+                }
+            }
+            Change::Replace(r) => {
+                self.buffer.replace_many(&r.backward());
+            }
         }
         (self.anchor, self.head) = step.before;
         self.goal_column = None;
@@ -131,9 +138,16 @@ impl Editor {
         let Some(step) = self.history.pop_redo() else {
             return;
         };
-        for e in &step.edits {
-            self.buffer.delete(e.offset..e.offset + e.deleted.len());
-            self.buffer.insert(e.offset, &e.inserted);
+        match &step.change {
+            Change::Edits(edits) => {
+                for e in edits {
+                    self.buffer.delete(e.offset..e.offset + e.deleted.len());
+                    self.buffer.insert(e.offset, &e.inserted);
+                }
+            }
+            Change::Replace(r) => {
+                self.buffer.replace_many(&r.forward());
+            }
         }
         (self.anchor, self.head) = step.after;
         self.goal_column = None;
@@ -456,23 +470,19 @@ impl Editor {
         }
         let text = normalize_newlines(replacement, self.newline);
         let before = (self.anchor, self.head);
-        // 뒤에서부터 바꿔야 앞쪽 위치가 밀리지 않는다.
-        let mut edits = Vec::with_capacity(matches.len());
-        for m in matches.iter().rev() {
-            let deleted = self.buffer.slice(m.clone());
-            self.buffer.delete(m.clone());
-            self.buffer.insert(m.start, &text);
-            edits.push(Edit {
-                offset: m.start,
-                deleted,
-                inserted: text.clone(),
-            });
-        }
+        let batch: Vec<(Range<usize>, &str)> =
+            matches.iter().map(|m| (m.clone(), text.as_str())).collect();
+        let removed = self.buffer.replace_many(&batch);
+        drop(batch);
+        let count = matches.len();
         let first = matches[0].start;
+        let starts = matches.into_iter().map(|m| m.start).collect();
+        let replacement = Replacement::new(starts, removed, searcher.needle_len(), text);
         (self.anchor, self.head) = (first, first);
         self.goal_column = None;
-        self.history.record_group(edits, before, (first, first));
-        matches.len()
+        self.history
+            .record_replace(replacement, before, (first, first));
+        count
     }
 
     /// 이 문서의 줄바꿈 방식("\n" 또는 "\r\n")으로 줄을 바꾼다.
@@ -869,6 +879,31 @@ mod tests {
         e.set_cursor(0, false);
         assert!(!e.replace_next(&s, "x")); // 선택이 일치가 아니면 바꾸지 않고 찾기만
         assert_eq!(e.selection(), 14..17);
+    }
+
+    #[test]
+    fn replace_all_shrinking_and_growing_round_trips() {
+        let original = "가나 abAB 가나\n가나가나\nx가나";
+        for (needle, repl) in [("가나", ""), ("가나", "다라마바"), ("ab", "Z\n")] {
+            let mut e = editor(original);
+            let s = Searcher::new(needle, false).unwrap();
+            let n = e.replace_all(&s, repl);
+            let expected = original
+                .replace(needle, repl)
+                .replace("AB", if needle == "ab" { "Z\n" } else { "AB" });
+            assert_eq!(e.buffer().text(), expected, "{needle} → {repl}");
+            assert!(n > 0);
+            // 이어서 다른 편집, 그리고 되돌리기·다시 하기 여러 번.
+            e.insert("끝");
+            for _ in 0..2 {
+                e.undo();
+                e.undo();
+                assert_eq!(e.buffer().text(), original);
+                e.redo();
+                assert_eq!(e.buffer().text(), expected);
+                e.redo();
+            }
+        }
     }
 
     #[test]

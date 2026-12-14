@@ -33,7 +33,7 @@ define_class!(
     unsafe impl NSObjectProtocol for FindPanel {}
 
     impl FindPanel {
-        /// 찾기 칸에서 Enter, 또는 "다음 찾기" 버튼.
+        /// "다음 찾기" 버튼 (Enter).
         #[unsafe(method(findNextClicked:))]
         fn find_next_clicked(&self, _sender: Option<&AnyObject>) {
             self.find(false);
@@ -170,14 +170,8 @@ impl FindPanel {
             }
             content.addSubview(&button);
         }
-        // 찾기 칸에서 Enter를 누르면 다음 찾기.
-        // SAFETY: 이 객체에 정의된 셀렉터.
-        unsafe {
-            this.ivars().find_field.setTarget(Some(&this));
-            this.ivars()
-                .find_field
-                .setAction(Some(sel!(findNextClicked:)));
-        }
+        // 찾기 칸의 Enter는 기본 버튼("다음 찾기")이 받는다. 칸에 동작을 따로 걸면
+        // Enter 한 번에 두 번 찾고, 칸을 벗어날 때(Tab 등)도 찾아 버린다.
         this
     }
 
