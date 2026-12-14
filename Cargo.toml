@@ -16,7 +16,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std", "objc2-core-foundation", "objc2-core-graphics", "NSApplication", "NSResponder", "NSWindow", "NSView",
     "NSMenu", "NSMenuItem", "NSRunningApplication", "NSGraphics",
     "NSScrollView", "NSColor", "NSGraphicsContext", "NSOpenPanel", "NSSavePanel", "NSPanel",
-    "NSAlert", "NSClipView", "NSControl", "NSEvent", "NSTextInputClient", "NSTextInputContext",
+    "NSAlert", "NSClipView", "NSControl", "NSEvent", "NSTextInputClient", "NSTextInputContext", "NSButton",
 ] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
     "std", "CFString", "CFDictionary", "CFAttributedString", "CFNumber", "CFCGTypes",

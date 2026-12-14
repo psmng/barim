@@ -6,6 +6,7 @@
 use std::ops::Range;
 
 use super::Buffer;
+use super::history::{Edit, History, Kind};
 use super::layout::{byte_at_column, column_at};
 
 /// 커서 이동 종류.
@@ -34,6 +35,9 @@ pub struct Editor {
     head: usize,
     /// 위·아래로 움직일 때 유지할 칸. 좌우 이동이나 입력을 하면 잊는다.
     goal_column: Option<usize>,
+    history: History,
+    /// 이 문서의 줄바꿈 ("\n" 또는 "\r\n"). 첫 줄을 보고 정한다.
+    newline: &'static str,
 }
 
 /// 단어 이동용 글자 종류.
@@ -56,12 +60,83 @@ fn class_of(ch: char) -> CharClass {
 
 impl Editor {
     pub fn new(buffer: Buffer) -> Self {
+        let newline = if buffer.line(0).ends_with('\r') {
+            "\r\n"
+        } else {
+            "\n"
+        };
         Self {
             buffer,
             anchor: 0,
             head: 0,
             goal_column: None,
+            history: History::default(),
+            newline,
         }
+    }
+
+    /// 마지막 저장(또는 열기) 이후 내용이 바뀌었는지.
+    pub fn is_modified(&self) -> bool {
+        self.history.is_modified()
+    }
+
+    /// 지금 상태를 저장된 상태로 표시한다.
+    pub fn mark_saved(&mut self) {
+        self.history.mark_saved();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    pub fn undo(&mut self) {
+        let Some(step) = self.history.pop_undo() else {
+            return;
+        };
+        for e in step.edits.iter().rev() {
+            self.buffer.delete(e.offset..e.offset + e.inserted.len());
+            self.buffer.insert(e.offset, &e.deleted);
+        }
+        (self.anchor, self.head) = step.before;
+        self.goal_column = None;
+        self.history.push_redo(step);
+    }
+
+    pub fn redo(&mut self) {
+        let Some(step) = self.history.pop_redo() else {
+            return;
+        };
+        for e in &step.edits {
+            self.buffer.delete(e.offset..e.offset + e.deleted.len());
+            self.buffer.insert(e.offset, &e.inserted);
+        }
+        (self.anchor, self.head) = step.after;
+        self.goal_column = None;
+        self.history.push_undo(step);
+    }
+
+    /// `range`를 `text`로 바꾸고 기록한다. 커서는 넣은 글자 뒤로.
+    fn replace(&mut self, range: Range<usize>, text: &str, kind: Kind, before: (usize, usize)) {
+        if range.is_empty() && text.is_empty() {
+            (self.anchor, self.head) = before;
+            return;
+        }
+        let deleted = self.buffer.slice(range.clone());
+        self.buffer.delete(range.clone());
+        self.buffer.insert(range.start, text);
+        let head = range.start + text.len();
+        (self.anchor, self.head) = (head, head);
+        self.goal_column = None;
+        let edit = Edit {
+            offset: range.start,
+            deleted,
+            inserted: text.to_string(),
+        };
+        self.history.record(edit, kind, before, (head, head));
     }
 
     pub fn buffer(&self) -> &Buffer {
@@ -276,20 +351,47 @@ impl Editor {
 
     /// 선택을 지우고 그 자리에 글자를 넣는다. 커서는 넣은 글자 뒤로.
     pub fn insert(&mut self, text: &str) {
-        let sel = self.selection();
-        self.buffer.delete(sel.clone());
-        self.buffer.insert(sel.start, text);
-        self.set_cursor(sel.start + text.len(), false);
+        // 이어서 친 글자는 묶되, 줄바꿈에서는 끊는다.
+        let kind = if text.is_empty() || text.contains('\n') {
+            Kind::Other
+        } else {
+            Kind::Typing
+        };
+        self.replace(self.selection(), text, kind, (self.anchor, self.head));
+    }
+
+    /// 지정한 범위를 글자로 바꾼다. 입력기가 앞 글자를 고쳐 쓸 때 쓴다
+    /// (예: 한글 두벌식이 "ㅎ"을 "하"로 바꿈). 이어서 치는 글자로 취급해 묶는다.
+    pub fn replace_range(&mut self, range: Range<usize>, text: &str) {
+        let start = self.clamp_to_boundary(range.start);
+        let end = self.clamp_to_boundary(range.end.max(start));
+        let kind = if text.contains('\n') {
+            Kind::Other
+        } else {
+            Kind::Typing
+        };
+        self.replace(start..end, text, kind, (self.anchor, self.head));
+    }
+
+    /// 이 문서의 줄바꿈 방식("\n" 또는 "\r\n")으로 줄을 바꾼다.
+    pub fn insert_newline(&mut self) {
+        self.insert(self.newline);
     }
 
     /// 선택이 있으면 지우고, 없으면 `motion` 방향으로 늘린 범위를 지운다.
     fn delete_with(&mut self, motion: Motion) {
-        if !self.has_selection() {
+        let before = (self.anchor, self.head);
+        let kind = if self.has_selection() {
+            Kind::Other
+        } else {
             self.move_cursor(motion, true);
-        }
-        let sel = self.selection();
-        self.buffer.delete(sel.clone());
-        self.set_cursor(sel.start, false);
+            match motion {
+                Motion::Left => Kind::DeleteBackward,
+                Motion::Right => Kind::DeleteForward,
+                _ => Kind::Other,
+            }
+        };
+        self.replace(self.selection(), "", kind, before);
     }
 
     pub fn delete_backward(&mut self) {
@@ -452,6 +554,187 @@ mod tests {
         assert_eq!(e.selection(), 0..18); // 줄바꿈 포함
         e.select_line_at(20);
         assert_eq!(e.selection(), 18..22); // 마지막 줄
+    }
+
+    #[test]
+    fn undo_groups_typing_and_restores_cursor() {
+        let mut e = editor("abc");
+        e.set_cursor(3, false);
+        for ch in ["d", "e", "f"] {
+            e.insert(ch);
+        }
+        e.insert_newline();
+        e.insert("g");
+        assert_eq!(e.buffer().text(), "abcdef\ng");
+        e.undo(); // "g"
+        assert_eq!(e.buffer().text(), "abcdef\n");
+        e.undo(); // 줄바꿈
+        assert_eq!(e.buffer().text(), "abcdef");
+        e.undo(); // "def" 한 번에
+        assert_eq!(e.buffer().text(), "abc");
+        assert_eq!(e.head(), 3);
+        assert!(!e.can_undo());
+        e.redo();
+        e.redo();
+        assert_eq!(e.buffer().text(), "abcdef\n");
+        assert_eq!(e.head(), 7);
+    }
+
+    #[test]
+    fn undo_groups_backspaces_and_forward_deletes() {
+        let mut e = editor("hello world");
+        e.set_cursor(5, false);
+        for _ in 0..3 {
+            e.delete_backward();
+        }
+        assert_eq!(e.buffer().text(), "he world");
+        e.delete_forward();
+        e.delete_forward();
+        assert_eq!(e.buffer().text(), "heorld");
+        e.undo();
+        assert_eq!(e.buffer().text(), "he world");
+        e.undo();
+        assert_eq!(e.buffer().text(), "hello world");
+        assert_eq!(e.head(), 5);
+    }
+
+    #[test]
+    fn moving_cursor_breaks_typing_group() {
+        let mut e = editor("");
+        e.insert("a");
+        e.insert("b");
+        e.set_cursor(0, false);
+        e.insert("x");
+        e.undo();
+        assert_eq!(e.buffer().text(), "ab");
+        e.undo();
+        assert_eq!(e.buffer().text(), "");
+    }
+
+    #[test]
+    fn replace_selection_is_one_step_and_new_edit_clears_redo() {
+        let mut e = editor("hello world");
+        e.select(0, 5);
+        e.insert("H");
+        e.insert("i");
+        assert_eq!(e.buffer().text(), "Hi world");
+        e.undo();
+        assert_eq!(e.buffer().text(), "hello world");
+        assert_eq!(e.selection(), 0..5);
+        assert!(e.can_redo());
+        e.insert("X");
+        assert!(!e.can_redo());
+    }
+
+    #[test]
+    fn modified_flag_follows_save_point() {
+        let mut e = editor("a");
+        assert!(!e.is_modified());
+        e.insert("b");
+        assert!(e.is_modified());
+        e.mark_saved();
+        assert!(!e.is_modified());
+        e.insert("c"); // 저장 뒤 타이핑은 앞 단계에 합쳐지지 않아야 한다
+        assert!(e.is_modified());
+        e.undo();
+        assert!(!e.is_modified());
+        e.undo();
+        assert!(e.is_modified());
+        e.redo();
+        assert!(!e.is_modified());
+    }
+
+    #[test]
+    fn newline_follows_document_style() {
+        let mut e = editor("a\r\nb");
+        e.set_cursor(1, false);
+        e.insert_newline();
+        assert_eq!(e.buffer().text(), "a\r\n\r\nb");
+        let mut e = editor("a\nb");
+        e.insert_newline();
+        assert_eq!(e.buffer().text(), "\na\nb");
+    }
+
+    /// 무작위 편집 후 전부 되돌리면 원래대로, 전부 다시 하면 마지막 상태로.
+    #[test]
+    fn random_undo_redo_round_trip() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rand = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let original = "가나다\nabc def\n\n🙂 끝";
+        let mut e = editor(original);
+        for _ in 0..500 {
+            let len = e.buffer().len();
+            match rand(6) {
+                0 => e.insert(["x", "한", "\n", "ab"][rand(4)]),
+                1 => e.delete_backward(),
+                2 => e.delete_forward(),
+                3 => e.set_cursor(rand(len + 1), false),
+                4 => e.select(rand(len + 1), rand(len + 1)),
+                _ => e.move_cursor(Motion::WordRight, rand(2) == 0),
+            }
+        }
+        let last = e.buffer().text();
+        while e.can_undo() {
+            e.undo();
+        }
+        assert_eq!(e.buffer().text(), original);
+        assert!(!e.is_modified());
+        while e.can_redo() {
+            e.redo();
+        }
+        assert_eq!(e.buffer().text(), last);
+    }
+
+    /// 입력기가 앞 글자를 바꿔 넣는 방식(ㅎ → 하 → 한, 다음 글자에서 받침 이동).
+    #[test]
+    fn ime_replacement_composes_korean() {
+        let mut e = editor("");
+        e.insert("ㅎ");
+        e.replace_range(0..3, "하");
+        e.replace_range(0..3, "한");
+        e.insert("ㄱ");
+        e.replace_range(3..6, "그");
+        e.replace_range(3..6, "글");
+        assert_eq!(e.buffer().text(), "한글");
+        assert_eq!(e.head(), 6);
+        // 받침이 다음 글자로 넘어가는 경우: "감" + ㅏ → "가마"
+        e.insert(" ");
+        e.insert("감");
+        e.replace_range(7..10, "가마");
+        assert_eq!(e.buffer().text(), "한글 가마");
+        // 이어서 친 글자이므로 실행 취소 한 번에 모두 되돌아간다.
+        e.undo();
+        assert_eq!(e.buffer().text(), "");
+        e.redo();
+        assert_eq!(e.buffer().text(), "한글 가마");
+    }
+
+    /// 이번에 친 글자가 아니라 원래 있던 글자를 바꾸면 되돌릴 때 원래 글자가 살아난다.
+    #[test]
+    fn replacing_existing_char_restores_it_on_undo() {
+        let mut e = editor("하");
+        e.set_cursor(3, false);
+        e.replace_range(0..3, "한");
+        assert_eq!(e.buffer().text(), "한");
+        e.undo();
+        assert_eq!(e.buffer().text(), "하");
+    }
+
+    #[test]
+    fn ime_replacement_in_middle_of_text() {
+        let mut e = editor("앞뒤");
+        e.set_cursor(3, false);
+        e.insert("ㄴ");
+        e.replace_range(3..6, "나");
+        assert_eq!(e.buffer().text(), "앞나뒤");
+        assert_eq!(e.head(), 6);
+        e.undo();
+        assert_eq!(e.buffer().text(), "앞뒤");
     }
 
     #[test]
