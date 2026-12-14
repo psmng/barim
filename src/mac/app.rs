@@ -16,7 +16,7 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSApplicationTerminateReply, NSMenuItem, NSModalResponseOK, NSOpenPanel,
 };
-use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol};
+use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSURL};
 
 use super::codec::CfCodec;
 use super::document::{self, Document, alert};
@@ -62,6 +62,18 @@ define_class!(
             // 측정용: BARIM_EXIT_AFTER_LAUNCH가 있으면 첫 창을 띄운 직후 종료한다.
             if std::env::var_os("BARIM_EXIT_AFTER_LAUNCH").is_some() {
                 app.terminate(None);
+            }
+        }
+
+        /// Finder에서 파일을 더블클릭하거나 "다음으로 열기", Dock 아이콘에 끌어다 놓기.
+        /// 앱이 이걸로 시작되면 applicationDidFinishLaunching보다 먼저 오므로,
+        /// 그때는 빈 새 문서를 따로 만들지 않는다.
+        #[unsafe(method(application:openURLs:))]
+        fn open_urls(&self, _app: &NSApplication, urls: &NSArray<NSURL>) {
+            for i in 0..urls.count() {
+                if let Some(path) = urls.objectAtIndex(i).path() {
+                    self.open_path(Path::new(&path.to_string()));
+                }
             }
         }
 
