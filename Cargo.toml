@@ -1,0 +1,19 @@
+[package]
+name = "barim"
+version = "0.0.1"
+edition = "2024"
+description = "A super lightweight text editor for macOS"
+license = "MIT"
+publish = false
+
+[dependencies]
+
+# 릴리스 빌드는 바이너리 크기와 시작 속도를 최우선으로 한다.
+[profile.release]
+opt-level = 3        # 속도 우선. 크기만 볼 땐 "z"와 비교 측정 예정
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+incremental = false
