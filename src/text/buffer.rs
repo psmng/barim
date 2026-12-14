@@ -92,6 +92,22 @@ impl Buffer {
         self.original_lines.longest_line(self.original.len())
     }
 
+    /// 지금 문서에서 가장 긴 줄의 바이트 수. 문서 전체를 훑으므로 모두 바꾸기처럼
+    /// 드문 일 뒤에만 쓴다.
+    pub fn longest_line(&self) -> usize {
+        let (mut longest, mut current) = (0, 0);
+        for chunk in self.chunks() {
+            let mut rest = chunk;
+            while let Some(i) = rest.iter().position(|&b| b == b'\n') {
+                longest = longest.max(current + i);
+                current = 0;
+                rest = &rest[i + 1..];
+            }
+            current += rest.len();
+        }
+        longest.max(current)
+    }
+
     /// 줄 수. 빈 문서도 1줄이고, 마지막 `\n` 뒤에도 빈 줄이 하나 있다.
     pub fn line_count(&self) -> usize {
         self.newlines + 1
@@ -117,6 +133,21 @@ impl Buffer {
     /// 문서 순서대로 바이트 조각을 돌려준다. 그리기·저장은 이걸로 복사 없이 한다.
     pub fn chunks(&self) -> impl Iterator<Item = &[u8]> {
         self.pieces.iter().map(|p| self.piece_bytes(p))
+    }
+
+    /// `range`에 걸친 바이트 조각을 (문서 위치, 조각) 쌍으로 차례로 돌려준다. 복사 없음.
+    pub fn chunks_in(&self, range: Range<usize>) -> impl Iterator<Item = (usize, &[u8])> {
+        let mut pos = 0;
+        self.chunks().filter_map(move |c| {
+            let (cs, ce) = (pos, pos + c.len());
+            pos = ce;
+            if ce <= range.start || cs >= range.end {
+                return None;
+            }
+            let a = range.start.max(cs);
+            let b = range.end.min(ce);
+            Some((a, &c[a - cs..b - cs]))
+        })
     }
 
     /// 문서 전체를 String으로. 테스트와 작은 문서용.
@@ -458,5 +489,14 @@ mod tests {
             }
             assert_matches(&buf, &model);
         }
+    }
+    #[test]
+    fn longest_line_sees_edits() {
+        let mut b = Buffer::from_bytes(b"ab\ncdef\ng".to_vec());
+        assert_eq!(b.longest_line(), 4);
+        b.insert(1, "xxxxx");
+        assert_eq!(b.longest_line(), 7);
+        b.insert(b.len(), "\n");
+        assert_eq!(b.longest_line(), 7);
     }
 }

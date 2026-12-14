@@ -97,6 +97,23 @@ impl History {
         });
     }
 
+    /// 여러 편집을 한 단계로 기록한다 (모두 바꾸기). `edits`는 적용한 순서대로.
+    pub fn record_group(&mut self, edits: Vec<Edit>, before: Cursor, after: Cursor) {
+        if edits.is_empty() {
+            return;
+        }
+        self.redo.clear();
+        self.next_id += 1;
+        self.undo.push(Step {
+            id: self.next_id,
+            kind: Kind::Other,
+            sealed: true,
+            edits,
+            before,
+            after,
+        });
+    }
+
     pub fn pop_undo(&mut self) -> Option<Step> {
         self.undo.pop()
     }

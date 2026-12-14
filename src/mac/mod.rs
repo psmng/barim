@@ -2,6 +2,7 @@
 
 mod app;
 mod editor_view;
+mod find_panel;
 mod line_numbers;
 mod menu;
 

@@ -50,6 +50,11 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
             Some(("복사하기", sel!(copy:), "c")),
             Some(("붙이기", sel!(paste:), "v")),
             Some(("전체 선택", sel!(selectAll:), "a")),
+            None,
+            Some(("찾기…", sel!(showFindPanel:), "f")),
+            Some(("다음 찾기", sel!(findNext:), "g")),
+            Some(("이전 찾기", sel!(findPrevious:), "G")),
+            Some(("선택한 내용으로 찾기", sel!(useSelectionForFind:), "e")),
         ],
     );
 

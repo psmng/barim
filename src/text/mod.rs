@@ -6,6 +6,7 @@ pub mod file;
 mod history;
 pub mod layout;
 mod line_index;
+pub mod search;
 
 pub use buffer::Buffer;
 pub use editor::{Editor, Motion};

@@ -8,6 +8,7 @@ use std::ops::Range;
 use super::Buffer;
 use super::history::{Edit, History, Kind};
 use super::layout::{byte_at_column, column_at};
+use super::search::Searcher;
 
 /// 커서 이동 종류.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -409,6 +410,71 @@ impl Editor {
         );
     }
 
+    /// 커서 뒤(선택이 있으면 선택 끝 뒤)의 다음 일치를 선택한다. 끝에 닿으면 처음부터.
+    pub fn find_next(&mut self, searcher: &Searcher) -> bool {
+        let from = self.selection().end;
+        self.select_found(searcher.find_next(&self.buffer, from))
+    }
+
+    /// 커서 앞(선택이 있으면 선택 시작 앞)의 이전 일치를 선택한다. 처음에 닿으면 끝부터.
+    pub fn find_prev(&mut self, searcher: &Searcher) -> bool {
+        let before = self.selection().start;
+        self.select_found(searcher.find_prev(&self.buffer, before))
+    }
+
+    fn select_found(&mut self, found: Option<Range<usize>>) -> bool {
+        match found {
+            Some(m) => {
+                self.select(m.start, m.end);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 선택한 글자가 찾는 말이면 바꾸고, 다음 일치를 선택한다. 바꿨으면 true.
+    pub fn replace_next(&mut self, searcher: &Searcher, replacement: &str) -> bool {
+        let replaced = searcher.is_match(&self.selected_text());
+        if replaced {
+            let text = normalize_newlines(replacement, self.newline);
+            self.replace(
+                self.selection(),
+                &text,
+                Kind::Other,
+                (self.anchor, self.head),
+            );
+        }
+        self.find_next(searcher);
+        replaced
+    }
+
+    /// 문서의 모든 일치를 바꾼다. 실행 취소 한 번에 되돌아간다. 바꾼 개수를 돌려준다.
+    pub fn replace_all(&mut self, searcher: &Searcher, replacement: &str) -> usize {
+        let matches = searcher.find_all(&self.buffer);
+        if matches.is_empty() {
+            return 0;
+        }
+        let text = normalize_newlines(replacement, self.newline);
+        let before = (self.anchor, self.head);
+        // 뒤에서부터 바꿔야 앞쪽 위치가 밀리지 않는다.
+        let mut edits = Vec::with_capacity(matches.len());
+        for m in matches.iter().rev() {
+            let deleted = self.buffer.slice(m.clone());
+            self.buffer.delete(m.clone());
+            self.buffer.insert(m.start, &text);
+            edits.push(Edit {
+                offset: m.start,
+                deleted,
+                inserted: text.clone(),
+            });
+        }
+        let first = matches[0].start;
+        (self.anchor, self.head) = (first, first);
+        self.goal_column = None;
+        self.history.record_group(edits, before, (first, first));
+        matches.len()
+    }
+
     /// 이 문서의 줄바꿈 방식("\n" 또는 "\r\n")으로 줄을 바꾼다.
     pub fn insert_newline(&mut self) {
         self.insert(self.newline);
@@ -787,6 +853,38 @@ mod tests {
         assert_eq!(e.selected_text(), "a");
         e.paste("1\r\n2");
         assert_eq!(e.buffer().text(), "1\n2b");
+    }
+
+    #[test]
+    fn find_and_replace_one_by_one() {
+        let mut e = editor("cat dog cat bird CAT");
+        let s = Searcher::new("cat", false).unwrap();
+        assert!(e.find_next(&s));
+        assert_eq!(e.selection(), 0..3);
+        assert!(e.replace_next(&s, "고양이"));
+        assert_eq!(e.buffer().text(), "고양이 dog cat bird CAT");
+        assert_eq!(e.selection(), 14..17); // 다음 일치가 선택됨
+        assert!(e.find_prev(&s));
+        assert_eq!(e.selection(), 23..26); // 앞에 없으니 끝으로 돌아감 → "CAT"
+        e.set_cursor(0, false);
+        assert!(!e.replace_next(&s, "x")); // 선택이 일치가 아니면 바꾸지 않고 찾기만
+        assert_eq!(e.selection(), 14..17);
+    }
+
+    #[test]
+    fn replace_all_is_one_undo_step() {
+        let mut e = editor("a-b-c\nd-e");
+        let s = Searcher::new("-", true).unwrap();
+        assert_eq!(e.replace_all(&s, " → "), 3);
+        assert_eq!(e.buffer().text(), "a → b → c\nd → e");
+        assert!(e.is_modified());
+        e.undo();
+        assert_eq!(e.buffer().text(), "a-b-c\nd-e");
+        assert!(!e.is_modified());
+        e.redo();
+        assert_eq!(e.buffer().text(), "a → b → c\nd → e");
+        let none = Searcher::new("없음", true).unwrap();
+        assert_eq!(e.replace_all(&none, "x"), 0);
     }
 
     #[test]

@@ -12,6 +12,7 @@
 use std::cell::{Cell, RefCell};
 
 use barim::text::layout::{DisplayLine, MAX_DRAW_CHARS, column_at};
+use barim::text::search::Searcher;
 use barim::text::{Buffer, Editor, Motion};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
@@ -475,6 +476,62 @@ impl EditorView {
     /// 저장했음을 기록한다. 창의 수정됨 표시는 부르는 쪽이 갱신한다.
     pub fn mark_saved(&self) {
         self.ivars().editor.borrow_mut().mark_saved();
+    }
+
+    // ── 찾기 / 바꾸기 (찾기 창이 부른다) ─────────────────────
+
+    /// 선택된 글자.
+    pub fn selected_text(&self) -> String {
+        self.ivars().editor.borrow().selected_text()
+    }
+
+    /// 다음(또는 이전) 일치를 선택하고 보이게 한다. 찾았으면 true.
+    pub fn find(&self, searcher: &Searcher, backwards: bool) -> bool {
+        self.commit_marked_text();
+        let mut found = false;
+        self.change(false, |e| {
+            found = if backwards {
+                e.find_prev(searcher)
+            } else {
+                e.find_next(searcher)
+            };
+        });
+        found
+    }
+
+    /// 선택이 일치하면 바꾸고 다음 일치를 선택한다. (바꿨는지, 다음을 찾았는지)
+    pub fn replace_next(&self, searcher: &Searcher, replacement: &str) -> (bool, bool) {
+        self.commit_marked_text();
+        let mut replaced = false;
+        self.change(true, |e| replaced = e.replace_next(searcher, replacement));
+        let found = {
+            let editor = self.ivars().editor.borrow();
+            editor.has_selection() && searcher.is_match(&editor.selected_text())
+        };
+        (replaced, found)
+    }
+
+    /// 모든 일치를 바꾼다. 바꾼 개수.
+    pub fn replace_all(&self, searcher: &Searcher, replacement: &str) -> usize {
+        self.commit_marked_text();
+        let mut count = 0;
+        self.change(true, |e| count = e.replace_all(searcher, replacement));
+        if count > 0 && replacement.len() > searcher.needle_len() {
+            // 커서 줄이 아닌 줄도 길어졌을 수 있으니 가로 폭을 다시 잰다.
+            let iv = self.ivars();
+            let longest = iv
+                .editor
+                .borrow()
+                .buffer()
+                .longest_line()
+                .min(MAX_DRAW_CHARS);
+            let width = (longest as f64 * iv.char_width + 2.0 * PAD_X).ceil();
+            if width > iv.content_width.get() {
+                iv.content_width.set(width);
+                self.update_frame_size();
+            }
+        }
+        count
     }
 
     // ── 편집 ──────────────────────────────────────────────
