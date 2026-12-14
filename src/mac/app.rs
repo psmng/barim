@@ -1,17 +1,21 @@
-//! NSApplication 시작, 앱 델리게이트, 메인 창, 파일 열기.
+//! NSApplication 시작, 앱 델리게이트, 메인 창, 파일 열기·저장.
+//!
+//! 지금은 창 하나에 문서 하나다 (탭/여러 문서는 7단계). 파일 메뉴 명령은
+//! 응답 체인 끝의 앱 델리게이트가 받는다.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use barim::text::Buffer;
+use barim::text::{Buffer, file};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAlert, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSBackingStoreType, NSColor, NSModalResponseOK, NSOpenPanel, NSScrollView, NSWindow,
-    NSWindowStyleMask,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication,
+    NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply,
+    NSBackingStoreType, NSColor, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSScrollView,
+    NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, ns_string,
@@ -23,12 +27,17 @@ use super::menu;
 /// 첫 창의 기본 크기 (포인트 단위).
 const INITIAL_WIDTH: f64 = 900.0;
 const INITIAL_HEIGHT: f64 = 640.0;
+const UNTITLED: &str = "제목 없음";
 
 #[derive(Default)]
 struct Ivars {
     /// 메인 창과 그 안의 텍스트 뷰. 델리게이트가 소유해서 살아 있게 한다.
     window: OnceCell<Retained<NSWindow>>,
     editor: OnceCell<Retained<EditorView>>,
+    /// 지금 문서의 파일 경로. 새 문서면 없음.
+    path: RefCell<Option<PathBuf>>,
+    /// 열 때 UTF-8이 아니어서 글자를 바꿔 읽었는지.
+    lossy: Cell<bool>,
 }
 
 define_class!(
@@ -45,16 +54,18 @@ define_class!(
         fn did_finish_launching(&self, _notification: &NSNotification) {
             let mtm = self.mtm();
             let (window, editor) = new_main_window(mtm);
+            window.setDelegate(Some(ProtocolObject::from_ref(self)));
             let _ = self.ivars().window.set(window);
             let _ = self.ivars().editor.set(editor);
+            self.update_title();
 
             // `barim 파일경로` 로 실행하면 그 파일을 연다. (-로 시작하는 건 시스템 인자)
-            if let Some(path) = std::env::args_os().skip(1).find(|a| !a.to_string_lossy().starts_with('-')) {
+            let arg = std::env::args_os().skip(1).find(|a| !a.to_string_lossy().starts_with('-'));
+            if let Some(path) = arg {
                 self.open_path(Path::new(&path));
             }
 
-            let window = self.ivars().window.get().unwrap();
-            window.makeKeyAndOrderFront(None);
+            self.window().makeKeyAndOrderFront(None);
             let app = NSApplication::sharedApplication(mtm);
             #[allow(deprecated)] // activate()는 macOS 14 이상이라 하위 호환용으로 유지
             app.activateIgnoringOtherApps(true);
@@ -69,12 +80,43 @@ define_class!(
         fn should_terminate_after_last_window_closed(&self, _app: &NSApplication) -> bool {
             true
         }
+
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
+            if self.confirm_discard() {
+                NSApplicationTerminateReply::TerminateNow
+            } else {
+                NSApplicationTerminateReply::TerminateCancel
+            }
+        }
+    }
+
+    unsafe impl NSWindowDelegate for AppDelegate {
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, _sender: &NSWindow) -> bool {
+            self.confirm_discard()
+        }
     }
 
     impl AppDelegate {
-        /// 파일 > 열기 (⌘O). 응답 체인 끝의 앱 델리게이트가 받는다.
+        /// 파일 > 새로 만들기 (⌘N)
+        #[unsafe(method(newDocument:))]
+        fn new_document(&self, _sender: Option<&AnyObject>) {
+            if !self.confirm_discard() {
+                return;
+            }
+            self.editor().set_buffer(Buffer::new());
+            self.ivars().path.replace(None);
+            self.ivars().lossy.set(false);
+            self.update_title();
+        }
+
+        /// 파일 > 열기 (⌘O)
         #[unsafe(method(openDocument:))]
         fn open_document(&self, _sender: Option<&AnyObject>) {
+            if !self.confirm_discard() {
+                return;
+            }
             let panel = NSOpenPanel::openPanel(self.mtm());
             panel.setCanChooseFiles(true);
             panel.setCanChooseDirectories(false);
@@ -87,6 +129,18 @@ define_class!(
                 self.open_path(Path::new(&path.to_string()));
             }
         }
+
+        /// 파일 > 저장 (⌘S)
+        #[unsafe(method(saveDocument:))]
+        fn save_document(&self, _sender: Option<&AnyObject>) {
+            self.save(false);
+        }
+
+        /// 파일 > 다른 이름으로 저장 (⇧⌘S)
+        #[unsafe(method(saveDocumentAs:))]
+        fn save_document_as(&self, _sender: Option<&AnyObject>) {
+            self.save(true);
+        }
     }
 );
 
@@ -97,59 +151,156 @@ impl AppDelegate {
         unsafe { msg_send![super(this), init] }
     }
 
+    fn window(&self) -> &NSWindow {
+        self.ivars().window.get().expect("창은 시작할 때 만든다")
+    }
+
+    fn editor(&self) -> &EditorView {
+        self.ivars()
+            .editor
+            .get()
+            .expect("텍스트 뷰는 시작할 때 만든다")
+    }
+
+    fn display_name(&self) -> String {
+        match &*self.ivars().path.borrow() {
+            Some(path) => path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            ),
+            None => UNTITLED.to_string(),
+        }
+    }
+
+    /// 창 제목과 수정됨 표시를 지금 문서에 맞춘다.
+    fn update_title(&self) {
+        let window = self.window();
+        match &*self.ivars().path.borrow() {
+            Some(path) => {
+                window.setTitleWithRepresentedFilename(&NSString::from_str(&path.to_string_lossy()))
+            }
+            None => {
+                window.setRepresentedFilename(ns_string!(""));
+                window.setTitle(&NSString::from_str(UNTITLED));
+            }
+        }
+        window.setDocumentEdited(self.editor().is_modified());
+    }
+
     fn open_path(&self, path: &Path) {
         let started = Instant::now();
-        let buffer = match load_file(path) {
-            Ok(buffer) => buffer,
+        let loaded = match file::load(path) {
+            Ok(loaded) => loaded,
             Err(err) => {
-                show_error(
-                    self.mtm(),
-                    &format!("“{}”을(를) 열 수 없습니다.", path.display()),
-                    &err.to_string(),
-                );
+                let message = format!("“{}”을(를) 열 수 없습니다.", path.display());
+                alert(self.mtm(), &message, &err.to_string(), &["확인"]);
                 return;
             }
         };
-        let loaded = started.elapsed();
-        let (Some(window), Some(editor)) = (self.ivars().window.get(), self.ivars().editor.get())
-        else {
-            return;
-        };
-        let lines = buffer.line_count();
-        editor.set_buffer(buffer);
-        let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
-        window.setTitleWithRepresentedFilename(&NSString::from_str(&absolute.to_string_lossy()));
+        let read = started.elapsed();
+        let lines = loaded.buffer.line_count();
+        self.editor().set_buffer(loaded.buffer);
+        let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.ivars().path.replace(Some(absolute));
+        self.ivars().lossy.set(loaded.lossy);
+        self.update_title();
 
         // 측정용: BARIM_TIMING이 있으면 여는 데 걸린 시간을 표준 오류로 찍는다.
         if std::env::var_os("BARIM_TIMING").is_some() {
             eprintln!(
                 "barim: {} 열기 — 읽기+색인 {:?}, 뷰 준비까지 {:?}, {lines}줄",
                 path.display(),
-                loaded,
+                read,
                 started.elapsed()
             );
         }
     }
+
+    /// 저장한다. 경로가 없거나 `ask_path`면 저장 창을 띄운다. 저장했으면 true.
+    fn save(&self, ask_path: bool) -> bool {
+        let current = self.ivars().path.borrow().clone();
+        let path = match current {
+            Some(path) if !ask_path => {
+                // 깨진 글자로 읽은 파일을 같은 자리에 저장하면 원래 바이트가 사라진다.
+                if self.ivars().lossy.get() {
+                    let detail = "UTF-8이 아닌 부분을 �로 바꿔 읽었습니다. 저장하면 그 부분의 원래 내용이 사라집니다.";
+                    let choice = alert(self.mtm(), "그래도 저장할까요?", detail, &["저장", "취소"]);
+                    if choice != NSAlertFirstButtonReturn {
+                        return false;
+                    }
+                }
+                path
+            }
+            _ => match self.ask_save_path() {
+                Some(path) => path,
+                None => return false,
+            },
+        };
+
+        let editor = self.editor();
+        if let Err(err) = editor.with_editor(|e| file::save(&path, e.buffer())) {
+            let message = format!("“{}”을(를) 저장할 수 없습니다.", path.display());
+            alert(self.mtm(), &message, &err.to_string(), &["확인"]);
+            return false;
+        }
+        editor.mark_saved();
+        self.ivars().path.replace(Some(path));
+        self.ivars().lossy.set(false);
+        self.update_title();
+        true
+    }
+
+    fn ask_save_path(&self) -> Option<PathBuf> {
+        let panel = NSSavePanel::savePanel(self.mtm());
+        panel.setCanCreateDirectories(true);
+        let name = match &*self.ivars().path.borrow() {
+            Some(_) => self.display_name(),
+            None => format!("{UNTITLED}.txt"),
+        };
+        panel.setNameFieldStringValue(&NSString::from_str(&name));
+        if panel.runModal() != NSModalResponseOK {
+            return None;
+        }
+        panel
+            .URL()
+            .and_then(|url| url.path())
+            .map(|p| PathBuf::from(p.to_string()))
+    }
+
+    /// 수정된 문서를 버려도 되는지 묻는다. 저장했거나 버리기로 했으면 true.
+    fn confirm_discard(&self) -> bool {
+        if !self.editor().is_modified() {
+            return true;
+        }
+        let message = format!("“{}”의 변경 사항을 저장할까요?", self.display_name());
+        let detail = "저장하지 않으면 변경 사항이 사라집니다.";
+        let choice = alert(
+            self.mtm(),
+            &message,
+            detail,
+            &["저장", "취소", "저장 안 함"],
+        );
+        if choice == NSAlertFirstButtonReturn {
+            self.save(false)
+        } else if choice == NSAlertSecondButtonReturn {
+            false
+        } else {
+            // 창을 닫은 뒤 앱 종료에서 다시 묻지 않도록 저장된 것으로 친다.
+            self.editor().mark_saved();
+            true
+        }
+    }
 }
 
-/// 파일을 읽어 버퍼로 만든다. UTF-8이 아니면 깨진 바이트를 �로 바꾼다.
-/// (다른 인코딩 지원은 이후 단계)
-fn load_file(path: &Path) -> std::io::Result<Buffer> {
-    let bytes = std::fs::read(path)?;
-    let bytes = match String::from_utf8(bytes) {
-        Ok(text) => text.into_bytes(),
-        Err(err) => String::from_utf8_lossy(err.as_bytes())
-            .into_owned()
-            .into_bytes(),
-    };
-    Ok(Buffer::from_bytes(bytes))
-}
-
-fn show_error(mtm: MainThreadMarker, message: &str, detail: &str) {
+/// 경고창을 띄우고 누른 버튼(NSAlertFirstButtonReturn부터)을 돌려준다.
+fn alert(mtm: MainThreadMarker, message: &str, detail: &str, buttons: &[&str]) -> isize {
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&NSString::from_str(message));
     alert.setInformativeText(&NSString::from_str(detail));
-    alert.runModal();
+    for title in buttons {
+        alert.addButtonWithTitle(&NSString::from_str(title));
+    }
+    alert.runModal()
 }
 
 fn new_main_window(mtm: MainThreadMarker) -> (Retained<NSWindow>, Retained<EditorView>) {
@@ -175,7 +326,6 @@ fn new_main_window(mtm: MainThreadMarker) -> (Retained<NSWindow>, Retained<Edito
     // 창 수명은 Retained가 관리하므로 닫을 때 AppKit이 해제하지 않게 한다.
     // SAFETY: Retained로 소유 중이라 안전하다.
     unsafe { window.setReleasedWhenClosed(false) };
-    window.setTitle(ns_string!("제목 없음 — barim"));
 
     let scroll = NSScrollView::new(mtm);
     scroll.setHasVerticalScroller(true);

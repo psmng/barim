@@ -29,9 +29,12 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
         mtm,
         ns_string!("파일"),
         &[
+            Some(("새로 만들기", sel!(newDocument:), "n")),
             Some(("열기…", sel!(openDocument:), "o")),
             None,
             Some(("닫기", sel!(performClose:), "w")),
+            Some(("저장", sel!(saveDocument:), "s")),
+            Some(("다른 이름으로 저장…", sel!(saveDocumentAs:), "S")),
         ],
     );
 

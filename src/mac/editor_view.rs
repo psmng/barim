@@ -17,8 +17,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSColor, NSEvent, NSEventModifierFlags, NSGraphicsContext, NSRectFill, NSTextInputClient,
-    NSView,
+    NSColor, NSEvent, NSEventModifierFlags, NSGraphicsContext, NSMenuItem, NSRectFill,
+    NSTextInputClient, NSView,
 };
 use objc2_core_foundation::{
     CFAttributedString, CFBoolean, CFDictionary, CFRetained, CFString, CFType, CGAffineTransform,
@@ -126,6 +126,29 @@ define_class!(
         #[unsafe(method(selectAll:))]
         fn select_all(&self, _sender: Option<&AnyObject>) {
             self.change(false, Editor::select_all);
+        }
+
+        #[unsafe(method(undo:))]
+        fn undo(&self, _sender: Option<&AnyObject>) {
+            self.discard_marked_text();
+            self.change(true, Editor::undo);
+        }
+
+        #[unsafe(method(redo:))]
+        fn redo(&self, _sender: Option<&AnyObject>) {
+            self.discard_marked_text();
+            self.change(true, Editor::redo);
+        }
+
+        /// 실행 취소/다시 실행할 게 없으면 메뉴를 흐리게 한다.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            let editor = self.ivars().editor.borrow();
+            match item.action() {
+                Some(s) if s == sel!(undo:) => editor.can_undo(),
+                Some(s) if s == sel!(redo:) => editor.can_redo(),
+                _ => true,
+            }
         }
     }
 
@@ -264,6 +287,20 @@ impl EditorView {
         self.setNeedsDisplay(true);
     }
 
+    /// 문서를 읽기 전용으로 빌려 쓴다 (저장 등).
+    pub fn with_editor<R>(&self, f: impl FnOnce(&Editor) -> R) -> R {
+        f(&self.ivars().editor.borrow())
+    }
+
+    pub fn is_modified(&self) -> bool {
+        self.ivars().editor.borrow().is_modified()
+    }
+
+    /// 저장했음을 기록한다. 창의 수정됨 표시는 부르는 쪽이 갱신한다.
+    pub fn mark_saved(&self) {
+        self.ivars().editor.borrow_mut().mark_saved();
+    }
+
     // ── 편집 ──────────────────────────────────────────────
 
     /// 편집 상태를 바꾸고 화면을 갱신한다. `edited`면 문서 내용이 바뀐 것.
@@ -273,7 +310,7 @@ impl EditorView {
             self.grow_width_for_caret_line();
             self.update_frame_size();
             if let Some(window) = self.window() {
-                window.setDocumentEdited(true);
+                window.setDocumentEdited(self.ivars().editor.borrow().is_modified());
             }
         }
         self.refresh(true);
@@ -288,6 +325,15 @@ impl EditorView {
             rect.origin.x -= self.ivars().char_width * 2.0;
             rect.size.width += self.ivars().char_width * 4.0;
             self.scrollRectToVisible(rect);
+        }
+    }
+
+    /// 조합 중인 글자를 버린다 (실행 취소 등 문서가 통째로 바뀔 때).
+    fn discard_marked_text(&self) {
+        if self.ivars().marked.take().is_some()
+            && let Some(ctx) = self.inputContext()
+        {
+            ctx.discardMarkedText();
         }
     }
 
@@ -367,7 +413,7 @@ impl EditorView {
             s if s == sel!(deleteForward:) => Editor::delete_forward,
             s if s == sel!(deleteWordBackward:) => Editor::delete_word_backward,
             s if s == sel!(deleteToBeginningOfLine:) => Editor::delete_to_line_start,
-            s if s == sel!(insertNewline:) || s == sel!(insertLineBreak:) => |e| e.insert("\n"),
+            s if s == sel!(insertNewline:) || s == sel!(insertLineBreak:) => Editor::insert_newline,
             s if s == sel!(insertTab:) => |e| e.insert("\t"),
             s if s == sel!(cancelOperation:) => {
                 return self.change(false, |e| e.set_cursor(e.head(), false));

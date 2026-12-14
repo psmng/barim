@@ -2,6 +2,8 @@
 
 mod buffer;
 mod editor;
+pub mod file;
+mod history;
 pub mod layout;
 mod line_index;
 
