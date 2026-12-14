@@ -1,0 +1,22 @@
+# Rust build output
+/target
+**/*.rs.bk
+
+# macOS
+.DS_Store
+*.app/
+
+# Editors
+.idea/
+.vscode/
+*.swp
+
+# Claude / AI assistant files (never commit)
+CLAUDE.md
+CLAUDE.local.md
+**/CLAUDE.md
+.claude/
+**/.claude/
+.claude*
+claude*.md
+*.claude.md
