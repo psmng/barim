@@ -20,14 +20,27 @@ pub const TAB_WIDTH: usize = 4;
 /// 한 줄에서 화면에 그리는 최대 글자 수. 수 MB짜리 한 줄에서도 멈추지 않도록 자른다.
 pub const MAX_DRAW_CHARS: usize = 4096;
 
-/// 영문 밖 글자의 폭(단위)을 재는 함수. 앱이 시작할 때 한 번 정한다.
-static MEASURE: OnceLock<fn(char) -> usize> = OnceLock::new();
+/// 영문 밖 글자(또는 이모지 표시가 붙은 글자 묶음)의 폭(단위)을 재는 함수.
+/// 앱이 시작할 때 한 번 정한다.
+static MEASURE: OnceLock<fn(&str) -> usize> = OnceLock::new();
 
 /// 영문 밖 글자의 실제 폭(단위)을 재는 함수를 정한다. 처음 한 번만 효과가 있다.
-/// 정하지 않으면 한글·한자·전각은 2칸, 나머지는 1칸으로 어림한다.
-pub fn set_measure(measure: fn(char) -> usize) {
+/// 정하지 않으면 한글·한자·전각·이모지는 2칸, 나머지는 1칸으로 어림한다.
+pub fn set_measure(measure: fn(&str) -> usize) {
     let _ = MEASURE.set(measure);
 }
+
+/// 글자(묶음) 문자열의 폭. 재는 함수가 없으면 첫 글자로 어림한다.
+fn measured(text: &str) -> usize {
+    match MEASURE.get() {
+        Some(measure) => measure(text),
+        None if text.contains(EMOJI_STYLE) => 2 * CELL,
+        None => text.chars().next().map_or(0, estimated_width),
+    }
+}
+
+/// 앞 글자를 이모지 모양(보통 더 넓다)으로 그리라는 표시 (❤️, 1️⃣, ©️).
+const EMOJI_STYLE: char = '\u{FE0F}';
 
 /// 어림 폭: 동아시아 넓은 글자는 2칸, 나머지는 1칸.
 pub fn estimated_width(ch: char) -> usize {
@@ -54,7 +67,7 @@ fn is_wide(ch: char) -> bool {
 
 /// 앞 글자에 붙어 한 글자로 그려지는 글자: 결합 부호, 풀어 쓴 한글(NFD)의
 /// 가운뎃소리·끝소리, 이음표(ZWJ/ZWNJ), 이체자 선택자, 피부색 수식자.
-fn is_extending(ch: char) -> bool {
+pub(crate) fn is_extending(ch: char) -> bool {
     matches!(ch as u32,
         0x0300..=0x036F
         | 0x1160..=0x11FF
@@ -109,9 +122,7 @@ pub fn char_width(ch: char, position: usize) -> usize {
         '\t' => TAB_WIDTH * CELL - position % (TAB_WIDTH * CELL),
         c if c.is_ascii() => CELL,
         c if is_extending(c) || is_zero_width(c) => 0,
-        c => MEASURE
-            .get()
-            .map_or_else(|| estimated_width(c), |measure| measure(c)),
+        c => measured(c.encode_utf8(&mut [0; 4])),
     }
 }
 
@@ -134,7 +145,13 @@ pub fn clusters(line: &str) -> impl Iterator<Item = (usize, usize, usize, usize)
             chars.next();
             end = i + ch.len_utf8();
         }
-        let width = char_width(first, position);
+        // 이모지 표시가 붙으면 첫 글자만 잴 때보다 넓게 그려지므로 묶음째 잰다.
+        let text = &line[start..end];
+        let width = if first != '\t' && text.contains(EMOJI_STYLE) {
+            measured(text)
+        } else {
+            char_width(first, position)
+        };
         let at = position;
         position += width;
         Some((start, end, at, width))
@@ -295,6 +312,12 @@ mod tests {
         // 이음 시퀀스는 첫 글자 폭 하나만, 폭 없는 공백은 0.
         assert_eq!(position_at(&text, 3 + f), 3 * C); // é 한 칸 + 가족 그림 두 칸
         assert_eq!(position_at(&text, 26 + f) - position_at(&text, 23 + f), 0);
+        // 이모지 표시(FE0F)가 붙으면 묶음째 잰다 (재는 함수가 없으면 두 칸).
+        let heart = "\u{2764}\u{FE0F}x";
+        assert_eq!(position_at(heart, heart.len() - 1), 2 * C);
+        let keycap = "1\u{FE0F}\u{20E3}x";
+        assert_eq!(position_at(keycap, keycap.len() - 1), 2 * C);
+        assert_eq!(position_at("\u{2764}x", 3), C);
         // 묶음 안을 가리키는 바이트는 묶음 앞의 위치.
         assert_eq!(position_at(&text, 1), 0);
     }

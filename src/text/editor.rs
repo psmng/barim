@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use super::Buffer;
 use super::history::{self, Change, Cursors, Edit, History, Kind, Replacement};
-use super::layout::{byte_at_position, clusters, position_at};
+use super::layout::{byte_at_position, clusters, is_extending, position_at};
 use super::search::Searcher;
 
 /// 커서 이동 종류.
@@ -107,16 +107,41 @@ enum CharClass {
     Space,
     Word,
     Punct,
+    /// 앞 글자에 붙는 글자 (결합 악센트 등): 앞 글자와 같은 종류로 본다.
+    Mark,
 }
 
 fn class_of(ch: char) -> CharClass {
-    if ch.is_whitespace() {
+    if is_extending(ch) {
+        CharClass::Mark
+    } else if ch.is_whitespace() {
         CharClass::Space
     } else if ch.is_alphanumeric() || ch == '_' {
         CharClass::Word
     } else {
         CharClass::Punct
     }
+}
+
+/// `text` 끝에서 거꾸로 `class` 글자가 이어지는 곳의 시작. 붙는 글자는 앞 글자를 따른다.
+fn start_of_run(text: &str, class: &CharClass) -> usize {
+    let mut start = text.len();
+    for (i, c) in text.char_indices().rev() {
+        if is_extending(c) {
+            continue;
+        }
+        if class_of(c) != *class {
+            break;
+        }
+        start = i;
+    }
+    start
+}
+
+/// `ch`가 `class` 단어에 들어가는지. 붙는 글자는 앞 글자를 따른다.
+fn in_class(ch: char, class: &CharClass) -> bool {
+    let c = class_of(ch);
+    c == *class || c == CharClass::Mark
 }
 
 impl Editor {
@@ -519,20 +544,15 @@ impl Editor {
         let Some(ch) = text[byte..]
             .chars()
             .next()
-            .or_else(|| text[..byte].chars().next_back())
+            .or_else(|| text[..byte].chars().rev().find(|&c| !is_extending(c)))
         else {
             return offset..offset;
         };
         let class = class_of(ch);
-        let left = text[..byte]
-            .char_indices()
-            .rev()
-            .take_while(|&(_, c)| class_of(c) == class)
-            .last()
-            .map_or(byte, |(i, _)| i);
+        let left = start_of_run(&text[..byte], &class);
         let right = text[byte..]
             .char_indices()
-            .find(|&(_, c)| class_of(c) != class)
+            .find(|&(_, c)| !in_class(c, &class))
             .map_or(text.len(), |(i, _)| byte + i);
         start + left..start + right
     }
@@ -692,18 +712,13 @@ impl Editor {
         }
         let text = self.buffer.line(line);
         let start = offset - byte;
-        let chars: Vec<(usize, char)> = text[..byte].char_indices().collect();
-        let mut i = chars.len();
-        while i > 0 && class_of(chars[i - 1].1) == CharClass::Space {
-            i -= 1;
+        // 앞 공백은 건너뛴다.
+        let before = text[..byte].trim_end_matches(char::is_whitespace).len();
+        // 붙는 글자는 건너뛰고 그 앞 글자로 단어 종류를 정한다.
+        match text[..before].chars().rev().find(|&c| !is_extending(c)) {
+            Some(base) => start + start_of_run(&text[..before], &class_of(base)),
+            None => start + before,
         }
-        if i > 0 {
-            let class = class_of(chars[i - 1].1);
-            while i > 0 && class_of(chars[i - 1].1) == class {
-                i -= 1;
-            }
-        }
-        start + chars.get(i).map_or(0, |&(b, _)| b)
     }
 
     /// 다음 단어의 끝. 줄 맨 끝이면 다음 줄 처음으로.
@@ -721,7 +736,7 @@ impl Editor {
         {}
         if let Some(&(_, c)) = iter.peek() {
             let class = class_of(c);
-            while iter.next_if(|&(_, c)| class_of(c) == class).is_some() {}
+            while iter.next_if(|&(_, c)| in_class(c, &class)).is_some() {}
         }
         start + byte + iter.peek().map_or(text.len() - byte, |&(b, _)| b)
     }
@@ -1017,6 +1032,31 @@ mod tests {
         e.move_cursor(Motion::DocStart, false);
         e.delete_forward();
         assert!(e.buffer().text().starts_with("\u{1100}\u{1173}\u{11AF}e"));
+    }
+
+    #[test]
+    fn word_motions_keep_combining_marks_with_their_letter() {
+        // "café éx" (é = e + 결합 악센트).
+        let text = "cafe\u{301} e\u{301}x";
+        let mut e = editor(text);
+        e.move_cursor(Motion::DocEnd, false);
+        e.delete_word_backward();
+        assert_eq!(e.buffer().text(), "cafe\u{301} ");
+        e.move_cursor(Motion::WordLeft, false);
+        assert_eq!(e.head(), 0);
+        e.move_cursor(Motion::WordRight, false);
+        assert_eq!(e.head(), 6);
+        e.select_word_at(2);
+        assert_eq!(e.selection(), 0..6);
+        e.select_word_at(6); // 단어 끝(공백 앞)
+        assert_eq!(e.selection(), 6..7);
+        // 기호 앞의 é에서 단어 이동이 é 중간에 서지 않는다.
+        let mut e = editor("e\u{301}..");
+        e.move_cursor(Motion::DocEnd, false);
+        e.move_cursor(Motion::WordLeft, false);
+        assert_eq!(e.head(), 3);
+        e.move_cursor(Motion::WordLeft, false);
+        assert_eq!(e.head(), 0);
     }
 
     #[test]

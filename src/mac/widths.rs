@@ -19,7 +19,7 @@ use super::editor_view::measure_width;
 struct Measurer {
     attributes: CFRetained<CFDictionary<CFString, CFType>>,
     char_width: f64,
-    cache: HashMap<char, usize>,
+    cache: HashMap<String, usize>,
 }
 
 thread_local! {
@@ -41,20 +41,17 @@ pub fn install(attributes: CFRetained<CFDictionary<CFString, CFType>>, char_widt
     layout::set_measure(measure);
 }
 
-/// 폭이 같은 묶음의 대표 글자.
-fn representative(ch: char) -> char {
-    match ch as u32 {
-        0xAC00..=0xD7A3 => '가',
-        _ => ch,
-    }
-}
-
-/// 글자 폭(단위). 메인 스레드에서만 잰다. 다른 스레드나 켜기 전에는 어림값.
-fn measure(ch: char) -> usize {
-    let key = representative(ch);
+/// 글자(묶음) 폭(단위). 메인 스레드에서만 잰다. 다른 스레드나 켜기 전에는 어림값.
+fn measure(text: &str) -> usize {
+    // 한글 음절은 모두 같은 폭이라 하나만 잰다.
+    let key = match text.chars().next() {
+        Some(c @ '가'..='힣') if text.len() == c.len_utf8() => "가",
+        _ => text,
+    };
+    let estimate = || text.chars().next().map_or(0, layout::estimated_width);
     MEASURER.with(|m| {
         let Ok(mut m) = m.try_borrow_mut() else {
-            return layout::estimated_width(ch);
+            return estimate();
         };
         let Some(Measurer {
             attributes,
@@ -62,12 +59,15 @@ fn measure(ch: char) -> usize {
             cache,
         }) = m.as_mut()
         else {
-            return layout::estimated_width(ch);
+            return estimate();
         };
-        *cache.entry(key).or_insert_with(|| {
-            let width = measure_width(&key.to_string(), attributes);
-            (width / *char_width * CELL as f64).round() as usize
-        })
+        if let Some(&width) = cache.get(key) {
+            return width;
+        }
+        let width = measure_width(key, attributes);
+        let units = (width / *char_width * CELL as f64).round() as usize;
+        cache.insert(key.to_owned(), units);
+        units
     })
 }
 
