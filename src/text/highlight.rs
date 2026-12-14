@@ -9,6 +9,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use super::Buffer;
+use super::layout::snap_forward;
 
 /// 칠하는 종류.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,6 +257,19 @@ fn word_len(s: &str, part: impl Fn(char) -> bool) -> usize {
         .map_or(s.len(), |(i, _)| i)
 }
 
+/// 색 구간 경계가 글자 묶음(1️⃣ = 1 + U+FE0F + U+20E3 등)을 나누지 않게 묶음 끝으로 민다.
+/// 나뉘면 CoreText가 이모지로 그리지 못한다.
+fn snap_spans(line: &str, mut spans: Vec<Span>) -> Vec<Span> {
+    if line.is_ascii() {
+        return spans;
+    }
+    for span in &mut spans {
+        span.range = snap_forward(line, span.range.start)..snap_forward(line, span.range.end);
+    }
+    spans.retain(|s| !s.range.is_empty());
+    spans
+}
+
 fn push(spans: &mut Vec<Span>, range: Range<usize>, kind: Kind) {
     if !range.is_empty() {
         spans.push(Span { range, kind });
@@ -312,7 +326,7 @@ impl Highlighter {
             };
             state = next;
             if line >= start {
-                out.push(spans);
+                out.push(snap_spans(content, spans));
             }
         }
         out
@@ -911,5 +925,14 @@ mod tests {
                 kind: Kind::Number
             }]
         ); // "줄 99"
+    }
+
+    #[test]
+    fn spans_do_not_split_emoji_keycaps() {
+        let buffer = Buffer::from_bytes("x = 1\u{FE0F}\u{20E3};\n".as_bytes().to_vec());
+        let mut h = Highlighter::new(syntax("rs"));
+        let spans = h.spans(&buffer, 0..1);
+        let number = spans[0].iter().find(|s| s.kind == Kind::Number).unwrap();
+        assert_eq!(number.range, 4..11); // 1 + FE0F + 20E3 전체
     }
 }

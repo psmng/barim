@@ -25,6 +25,7 @@ use objc2_foundation::{
 use super::codec::CfCodec;
 use super::editor_view::EditorView;
 use super::line_numbers::LineNumberRuler;
+use super::mapper::SnapshotMapper;
 use super::recent_menu;
 
 /// 새 창의 기본 크기 (포인트 단위).
@@ -240,7 +241,7 @@ impl Document {
                 return;
             }
         }
-        match file::load(&path, Some(encoding), &CfCodec) {
+        match file::load(&path, Some(encoding), &CfCodec, &SnapshotMapper) {
             Ok(loaded) => self.set_loaded(loaded, path),
             Err(err) => {
                 let message = format!("“{}”을(를) 다시 열 수 없습니다.", self.display_name());

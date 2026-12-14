@@ -21,6 +21,7 @@ use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSUR
 use super::codec::CfCodec;
 use super::document::{self, Document, alert};
 use super::find_panel::FindPanel;
+use super::mapper::SnapshotMapper;
 use super::{menu, recent_menu};
 
 #[derive(Default)]
@@ -223,7 +224,7 @@ impl AppDelegate {
         }
 
         let started = Instant::now();
-        let loaded = match file::load(&absolute, None, &CfCodec) {
+        let loaded = match file::load(&absolute, None, &CfCodec, &SnapshotMapper) {
             Ok(loaded) => loaded,
             Err(err) => {
                 recent_menu::remove(&absolute);
@@ -234,6 +235,7 @@ impl AppDelegate {
         };
         let read = started.elapsed();
         let lines = loaded.buffer.line_count();
+        let mapped = loaded.buffer.is_mapped();
 
         let doc = match document::current(mtm) {
             Some(doc) if doc.is_blank() => doc,
@@ -246,7 +248,7 @@ impl AppDelegate {
         // 측정용: BARIM_TIMING이 있으면 여는 데 걸린 시간을 표준 오류로 찍는다.
         if std::env::var_os("BARIM_TIMING").is_some() {
             eprintln!(
-                "barim: {} 열기 — 읽기+색인 {:?}, 뷰 준비까지 {:?}, {lines}줄",
+                "barim: {} 열기 — 읽기+색인 {:?}, 뷰 준비까지 {:?}, {lines}줄, 연결 {mapped}",
                 path.display(),
                 read,
                 started.elapsed()

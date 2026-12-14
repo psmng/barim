@@ -53,7 +53,7 @@ pub fn is_unrepresentable(err: &io::Error) -> bool {
     err.get_ref().is_some_and(|e| e.is::<Unrepresentable>())
 }
 
-const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+pub(crate) const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
 /// 플랫폼 변환기에 한 번에 넘기는 크기.
 const CHUNK: usize = 1 << 20;

@@ -26,7 +26,7 @@ objc2-core-graphics = { version = "0.3.2", default-features = false, features = 
 ] }
 objc2-core-text = { version = "0.3.2", default-features = false, features = [
     "std", "objc2-core-graphics", "CTFont", "CTLine",
-    "CTStringAttributes",
+    "CTStringAttributes", "CTParagraphStyle",
 ] }
 
 # 릴리스 빌드는 바이너리 크기와 시작 속도를 최우선으로 한다.

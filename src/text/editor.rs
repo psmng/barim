@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use super::Buffer;
 use super::history::{self, Change, Cursors, Edit, History, Kind, Replacement};
-use super::layout::{byte_at_column, column_at};
+use super::layout::{byte_at_position, clusters, is_extending, position_at};
 use super::search::Searcher;
 
 /// 커서 이동 종류.
@@ -39,7 +39,8 @@ pub struct Selection {
     pub anchor: usize,
     /// 커서 위치 (움직이는 끝).
     pub head: usize,
-    /// 위·아래로 움직일 때 유지할 칸. 좌우 이동이나 입력을 하면 잊는다.
+    /// 위·아래로 움직일 때 유지할 가로 위치 ([`layout`](super::layout) 단위).
+    /// 좌우 이동이나 입력을 하면 잊는다.
     goal: Option<usize>,
 }
 
@@ -78,6 +79,9 @@ pub struct Editor {
 }
 
 /// `\r\n`, `\r`, `\n`을 모두 `newline`으로 바꾼다.
+/// 좌우 이동에서 글자 묶음을 찾을 때 커서 앞뒤로 보는 바이트 수.
+const CLUSTER_WINDOW: usize = 256;
+
 fn normalize_newlines(text: &str, newline: &str) -> String {
     if !text.contains('\r') && newline == "\n" {
         return text.to_string();
@@ -103,16 +107,41 @@ enum CharClass {
     Space,
     Word,
     Punct,
+    /// 앞 글자에 붙는 글자 (결합 악센트 등): 앞 글자와 같은 종류로 본다.
+    Mark,
 }
 
 fn class_of(ch: char) -> CharClass {
-    if ch.is_whitespace() {
+    if is_extending(ch) {
+        CharClass::Mark
+    } else if ch.is_whitespace() {
         CharClass::Space
     } else if ch.is_alphanumeric() || ch == '_' {
         CharClass::Word
     } else {
         CharClass::Punct
     }
+}
+
+/// `text` 끝에서 거꾸로 `class` 글자가 이어지는 곳의 시작. 붙는 글자는 앞 글자를 따른다.
+fn start_of_run(text: &str, class: &CharClass) -> usize {
+    let mut start = text.len();
+    for (i, c) in text.char_indices().rev() {
+        if is_extending(c) {
+            continue;
+        }
+        if class_of(c) != *class {
+            break;
+        }
+        start = i;
+    }
+    start
+}
+
+/// `ch`가 `class` 단어에 들어가는지. 붙는 글자는 앞 글자를 따른다.
+fn in_class(ch: char, class: &CharClass) -> bool {
+    let c = class_of(ch);
+    c == *class || c == CharClass::Mark
 }
 
 impl Editor {
@@ -402,8 +431,9 @@ impl Editor {
         true
     }
 
-    /// 박스(열) 선택: (줄, 칸) `anchor`에서 `head`까지, 줄마다 두 칸 사이를 선택한다.
-    /// 칸이 줄 끝을 넘으면 줄 끝까지. 두 칸이 같으면 줄마다 커서만 둔다.
+    /// 박스(열) 선택: (줄, 가로 위치) `anchor`에서 `head`까지, 줄마다 두 위치 사이를
+    /// 선택한다. 위치는 [`layout`](super::layout) 단위이고, 줄 끝을 넘으면 줄 끝까지.
+    /// 두 위치가 같으면 줄마다 커서만 둔다.
     pub fn select_box(&mut self, anchor: (usize, usize), head: (usize, usize)) {
         let last = self.buffer.line_count() - 1;
         let (from, to) = (anchor.0.min(last), head.0.min(last));
@@ -412,8 +442,8 @@ impl Editor {
             .for_each_line(from.min(to)..from.max(to) + 1, |start, text| {
                 let text = text.strip_suffix('\r').unwrap_or(text);
                 sels.push(Selection {
-                    anchor: start + byte_at_column(text, anchor.1),
-                    head: start + byte_at_column(text, head.1),
+                    anchor: start + byte_at_position(text, anchor.1),
+                    head: start + byte_at_position(text, head.1),
                     goal: Some(head.1),
                 });
             });
@@ -421,7 +451,7 @@ impl Editor {
         self.primary = if to >= from { self.sels.len() - 1 } else { 0 };
     }
 
-    /// 주 커서 위(`delta` < 0)나 아래 줄의 같은 칸에 커서를 하나 더 둔다.
+    /// 주 커서 위(`delta` < 0)나 아래 줄의 같은 가로 위치에 커서를 하나 더 둔다.
     /// 새 커서가 주 커서가 되므로 거듭 누르면 계속 늘어난다.
     pub fn add_cursor_vertically(&mut self, delta: isize) {
         let sel = self.sels[self.primary];
@@ -434,10 +464,10 @@ impl Editor {
         };
         let goal = sel
             .goal
-            .unwrap_or_else(|| column_at(&self.buffer.line(line), byte));
+            .unwrap_or_else(|| position_at(&self.buffer.line(line), byte));
         let start = self.buffer.line_start(target);
         let text = self.buffer.line(target);
-        let at = start + byte_at_column(text.strip_suffix('\r').unwrap_or(&text), goal);
+        let at = start + byte_at_position(text.strip_suffix('\r').unwrap_or(&text), goal);
         self.sels[self.primary].goal = Some(goal);
         self.sels.push(Selection {
             anchor: at,
@@ -514,20 +544,15 @@ impl Editor {
         let Some(ch) = text[byte..]
             .chars()
             .next()
-            .or_else(|| text[..byte].chars().next_back())
+            .or_else(|| text[..byte].chars().rev().find(|&c| !is_extending(c)))
         else {
             return offset..offset;
         };
         let class = class_of(ch);
-        let left = text[..byte]
-            .char_indices()
-            .rev()
-            .take_while(|&(_, c)| class_of(c) == class)
-            .last()
-            .map_or(byte, |(i, _)| i);
+        let left = start_of_run(&text[..byte], &class);
         let right = text[byte..]
             .char_indices()
-            .find(|&(_, c)| class_of(c) != class)
+            .find(|&(_, c)| !in_class(c, &class))
             .map_or(text.len(), |(i, _)| byte + i);
         start + left..start + right
     }
@@ -579,6 +604,36 @@ impl Editor {
         next
     }
 
+    /// 앞쪽 글자 묶음 경계 (←, Backspace). 풀어 쓴 한글·결합 문자·이모지 이음
+    /// 시퀀스 중간에 서지 않는다. 줄 맨 앞이면 이전 줄로.
+    fn prev_cluster(&self, offset: usize) -> usize {
+        let (_, byte) = self.line_and_byte(offset);
+        if byte == 0 {
+            return self.prev_char(offset);
+        }
+        // 묶음은 짧으니 커서 앞 일부만 본다 (한 줄이 수백 MB여도 빠르게).
+        let from = self.clamp_to_boundary(offset.saturating_sub(CLUSTER_WINDOW).max(offset - byte));
+        let text = self.buffer.slice(from..offset);
+        from + clusters(&text).last().map_or(0, |(start, ..)| start)
+    }
+
+    /// 뒤쪽 글자 묶음 경계 (→, Delete). 줄 끝이면 다음 줄로.
+    fn next_cluster(&self, offset: usize) -> usize {
+        let line_end = self
+            .buffer
+            .line_range(self.buffer.line_of_offset(offset))
+            .end;
+        if offset >= line_end {
+            return self.next_char(offset);
+        }
+        let to = self.clamp_to_boundary((offset + CLUSTER_WINDOW).min(line_end));
+        let text = self.buffer.slice(offset..to);
+        offset
+            + clusters(&text)
+                .next()
+                .map_or(text.len(), |(_, end, ..)| end)
+    }
+
     /// 줄 번호와 그 줄 안의 바이트 위치.
     fn line_and_byte(&self, offset: usize) -> (usize, usize) {
         let line = self.buffer.line_of_offset(offset);
@@ -605,8 +660,8 @@ impl Editor {
         }
         let head = sel.head;
         let target = match motion {
-            Motion::Left => self.prev_char(head),
-            Motion::Right => self.next_char(head),
+            Motion::Left => self.prev_cluster(head),
+            Motion::Right => self.next_cluster(head),
             Motion::Up => return self.vertical(sel, -1, extend),
             Motion::Down => return self.vertical(sel, 1, extend),
             Motion::LinesUp(n) => return self.vertical(sel, -(n as isize), extend),
@@ -629,7 +684,7 @@ impl Editor {
     fn vertical(&self, sel: Selection, delta: isize, extend: bool) -> Selection {
         let (line, byte) = self.line_and_byte(sel.head);
         let text = self.buffer.line(line);
-        let goal = sel.goal.unwrap_or_else(|| column_at(&text, byte));
+        let goal = sel.goal.unwrap_or_else(|| position_at(&text, byte));
         let last = self.buffer.line_count() - 1;
         let target_line = line.saturating_add_signed(delta).min(last);
         let target = if delta < 0 && line == 0 {
@@ -640,7 +695,7 @@ impl Editor {
             let start = self.buffer.line_start(target_line);
             let target_text = self.buffer.line(target_line);
             let target_text = target_text.strip_suffix('\r').unwrap_or(&target_text);
-            start + byte_at_column(target_text, goal)
+            start + byte_at_position(target_text, goal)
         };
         Selection {
             anchor: if extend { sel.anchor } else { target },
@@ -657,18 +712,13 @@ impl Editor {
         }
         let text = self.buffer.line(line);
         let start = offset - byte;
-        let chars: Vec<(usize, char)> = text[..byte].char_indices().collect();
-        let mut i = chars.len();
-        while i > 0 && class_of(chars[i - 1].1) == CharClass::Space {
-            i -= 1;
+        // 앞 공백은 건너뛴다.
+        let before = text[..byte].trim_end_matches(char::is_whitespace).len();
+        // 붙는 글자는 건너뛰고 그 앞 글자로 단어 종류를 정한다.
+        match text[..before].chars().rev().find(|&c| !is_extending(c)) {
+            Some(base) => start + start_of_run(&text[..before], &class_of(base)),
+            None => start + before,
         }
-        if i > 0 {
-            let class = class_of(chars[i - 1].1);
-            while i > 0 && class_of(chars[i - 1].1) == class {
-                i -= 1;
-            }
-        }
-        start + chars.get(i).map_or(0, |&(b, _)| b)
     }
 
     /// 다음 단어의 끝. 줄 맨 끝이면 다음 줄 처음으로.
@@ -686,7 +736,7 @@ impl Editor {
         {}
         if let Some(&(_, c)) = iter.peek() {
             let class = class_of(c);
-            while iter.next_if(|&(_, c)| class_of(c) == class).is_some() {}
+            while iter.next_if(|&(_, c)| in_class(c, &class)).is_some() {}
         }
         start + byte + iter.peek().map_or(text.len() - byte, |&(b, _)| b)
     }
@@ -905,6 +955,7 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::layout::CELL;
 
     fn editor(text: &str) -> Editor {
         Editor::new(Buffer::from_bytes(text.as_bytes().to_vec()))
@@ -939,6 +990,88 @@ mod tests {
         assert_eq!(e.head(), 8);
         e.move_cursor(Motion::Left, false);
         assert_eq!(e.head(), 4);
+    }
+
+    #[test]
+    fn left_right_and_delete_step_whole_clusters() {
+        // 풀어 쓴(NFD) "한글", e + 결합 악센트, 가족 이모지(ZWJ), 국기 둘.
+        let nfd = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}";
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let flags = "\u{1F1F0}\u{1F1F7}\u{1F1EF}\u{1F1F5}";
+        let text = format!("{nfd}e\u{301}{family}{flags}");
+        let mut e = editor(&text);
+        let mut stops = vec![0];
+        for _ in 0..8 {
+            e.move_cursor(Motion::Right, false);
+            stops.push(e.head());
+        }
+        let b = |s: &str| s.len();
+        let expected = [
+            0,
+            9,
+            18,
+            21,
+            21 + b(family),
+            29 + b(family),
+            37 + b(family),
+            37 + b(family),
+            37 + b(family),
+        ];
+        assert_eq!(stops, expected);
+        for &want in expected[..6].iter().rev() {
+            e.move_cursor(Motion::Left, false);
+            assert_eq!(e.head(), want);
+        }
+        // Backspace와 Delete도 묶음째 지운다.
+        e.move_cursor(Motion::DocEnd, false);
+        e.delete_backward();
+        assert_eq!(
+            e.buffer().text(),
+            format!("{nfd}e\u{301}{family}\u{1F1F0}\u{1F1F7}")
+        );
+        e.move_cursor(Motion::DocStart, false);
+        e.delete_forward();
+        assert!(e.buffer().text().starts_with("\u{1100}\u{1173}\u{11AF}e"));
+    }
+
+    #[test]
+    fn word_motions_keep_combining_marks_with_their_letter() {
+        // "café éx" (é = e + 결합 악센트).
+        let text = "cafe\u{301} e\u{301}x";
+        let mut e = editor(text);
+        e.move_cursor(Motion::DocEnd, false);
+        e.delete_word_backward();
+        assert_eq!(e.buffer().text(), "cafe\u{301} ");
+        e.move_cursor(Motion::WordLeft, false);
+        assert_eq!(e.head(), 0);
+        e.move_cursor(Motion::WordRight, false);
+        assert_eq!(e.head(), 6);
+        e.select_word_at(2);
+        assert_eq!(e.selection(), 0..6);
+        e.select_word_at(6); // 단어 끝(공백 앞)
+        assert_eq!(e.selection(), 6..7);
+        // 기호 앞의 é에서 단어 이동이 é 중간에 서지 않는다.
+        let mut e = editor("e\u{301}..");
+        e.move_cursor(Motion::DocEnd, false);
+        e.move_cursor(Motion::WordLeft, false);
+        assert_eq!(e.head(), 3);
+        e.move_cursor(Motion::WordLeft, false);
+        assert_eq!(e.head(), 0);
+    }
+
+    #[test]
+    fn box_on_decomposed_hangul_keeps_syllables_whole() {
+        // 풀어 쓴 "한글파일"에서 둘째 글자만 박스로 지우면 "한파일".
+        let nfd = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}\u{1111}\u{1161}\u{110B}\u{1175}\u{11AF}";
+        let mut e = editor(&format!("{nfd}\n{nfd}"));
+        e.select_box((0, 2 * CELL), (1, 4 * CELL));
+        e.delete_backward();
+        let left = "\u{1112}\u{1161}\u{11AB}\u{1111}\u{1161}\u{110B}\u{1175}\u{11AF}";
+        assert_eq!(e.buffer().text(), format!("{left}\n{left}"));
+        // 묶음 중간을 가리키는 위치도 경계로 맞춘다.
+        e.select_box((0, 2 * CELL + 1), (1, 2 * CELL + 1));
+        assert!(e.selections().iter().all(|s| s.head == s.anchor));
+        assert_eq!(e.selections()[0].head, 9);
     }
 
     #[test]
@@ -1387,7 +1520,7 @@ mod tests {
     fn box_selection_copy_delete_and_paste_back() {
         let mut e = editor("abcd\nef\r\nghij");
         // CRLF 문서지만 둘째 줄 끝 \r은 칸에 넣지 않는다.
-        e.select_box((0, 1), (2, 3));
+        e.select_box((0, CELL), (2, 3 * CELL));
         let ranges: Vec<_> = e.selections().iter().map(|s| s.range()).collect();
         assert_eq!(ranges, [1..3, 6..7, 10..12]);
         assert_eq!(e.head(), 12);
@@ -1406,7 +1539,7 @@ mod tests {
         let original = "apple\nbanana\nab\n\ncherry";
         for key in ["backspace", "delete", "cut"] {
             let mut e = editor(original);
-            e.select_box((0, 1), (4, 5));
+            e.select_box((0, CELL), (4, 5 * CELL));
             let copied = e.selected_text();
             assert_eq!(copied, "pple\nanan\nb\n\nherr");
             match key {
@@ -1420,7 +1553,7 @@ mod tests {
         }
         // 마지막 줄이 짧아 복사한 글이 줄바꿈으로 끝나는 경우.
         let mut e = editor("apple\nbanana\na");
-        e.select_box((0, 1), (2, 5));
+        e.select_box((0, CELL), (2, 5 * CELL));
         let copied = e.selected_text();
         assert_eq!(copied, "pple\nanan\n");
         e.paste("");
@@ -1432,7 +1565,7 @@ mod tests {
     fn zero_width_box_types_on_every_line() {
         let mut e = editor("a\tb\nxy\n\n한글z");
         // 2칸: 탭(1~4칸) 안이면 가까운 쪽인 탭 앞, "xy" 끝, 빈 줄, "한" 뒤
-        e.select_box((0, 2), (3, 2));
+        e.select_box((0, 2 * CELL), (3, 2 * CELL));
         assert_eq!(e.selections().len(), 4);
         e.insert("|");
         assert_eq!(e.buffer().text(), "a|\tb\nxy|\n|\n한|글z");
@@ -1542,7 +1675,7 @@ mod tests {
                 3 => {
                     e.add_cursor(rand(len + 1));
                 }
-                4 => e.select_box((rand(lines), rand(6)), (rand(lines), rand(6))),
+                4 => e.select_box((rand(lines), rand(6) * CELL), (rand(lines), rand(6) * CELL)),
                 5 => e.paste(["1\n2", "q", "a\nb\nc\n"][rand(3)]),
                 6 => e.delete_word_backward(),
                 7 => e.add_cursor_vertically(if rand(2) == 0 { -1 } else { 1 }),
