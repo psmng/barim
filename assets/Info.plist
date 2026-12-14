@@ -68,7 +68,7 @@
 	</array>
 	<!-- 이 Mac에 종류가 등록되지 않은 확장자는 임시 종류(dyn.…)가 붙어 위 목록에 안 걸린다.
 	     여기서 소스·텍스트로 알려 준다. 다른 앱이 정식으로 선언한 종류가 있으면 그쪽이 쓰인다.
-	     (.ts는 macOS가 동영상(MPEG-2 TS)으로 알고 있어 넣지 않는다.) -->
+	     (.ts·.mts는 macOS가 동영상으로 알고 있어 넣지 않는다.) -->
 	<key>UTImportedTypeDeclarations</key>
 	<array>
 		<dict>
@@ -154,7 +154,6 @@
 				<key>public.filename-extension</key>
 				<array>
 					<string>tsx</string>
-					<string>mts</string>
 					<string>cts</string>
 				</array>
 			</dict>

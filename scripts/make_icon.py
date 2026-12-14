@@ -3,7 +3,6 @@
 
 바림(색이 번지듯 옅어지는 기법)처럼 글줄이 먹색에서 옥색으로 옅어진다.
 쓰는 법: python3 scripts/make_icon.py assets/icon.png
-        python3 scripts/make_icon.py --small assets/icon-small.png  (16·32픽셀용: 그림자 없음)
 """
 import sys
 from PIL import Image, ImageDraw, ImageFilter
@@ -31,15 +30,12 @@ def rr_mask(size, box, r):
     ImageDraw.Draw(m).rounded_rectangle(box, r, fill=255)
     return m
 
-SMALL = "--small" in sys.argv
 img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
 body = (sc(100), sc(100), sc(924), sc(924))
-# 아주 작은 크기에서는 번진 그림자가 판 밖의 반투명 얼룩이 되므로 뺀다.
-if not SMALL:
-    sh = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    ImageDraw.Draw(sh).rounded_rectangle((body[0], body[1] + sc(12), body[2], body[3] + sc(12)), sc(185), fill=(0, 0, 0, 90))
-    sh = sh.filter(ImageFilter.GaussianBlur(sc(18)))
-    img.alpha_composite(sh)
+sh = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+ImageDraw.Draw(sh).rounded_rectangle((body[0], body[1] + sc(12), body[2], body[3] + sc(12)), sc(185), fill=(0, 0, 0, 90))
+sh = sh.filter(ImageFilter.GaussianBlur(sc(18)))
+img.alpha_composite(sh)
 # background gradient (ink to jade)
 bg = vgrad(S, S, (34, 40, 92), (36, 132, 128)).convert("RGBA")
 img.paste(bg, (0, 0), rr_mask((S, S), body, sc(185)))
@@ -67,4 +63,4 @@ for i, (x0, x1) in enumerate(lines):
         d.rounded_rectangle((cx, sc(y - 18), cx + sc(14), sc(y + h + 18)), sc(7), fill=(236, 112, 60, 255))
     y += 78
 out = img.resize((1024, 1024), Image.LANCZOS)
-out.save(sys.argv[-1])
+out.save(sys.argv[1])

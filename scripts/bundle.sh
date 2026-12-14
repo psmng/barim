@@ -45,13 +45,13 @@ printf 'APPL????' > "$APP/Contents/PkgInfo"
 ICONSET=target/release/$NAME.iconset
 rm -rf "$ICONSET"
 mkdir -p "$ICONSET"
-# 32픽셀 이하는 그림자 없는 assets/icon-small.png로 만든다 (작은 크기에서 판 밖 얼룩 방지).
+# 1x 16·32픽셀과 16@2x는 넣지 않는다. 넣으면 macOS(27에서 확인)가 작은 크기에
+# 회색 판을 씌운다. 빼면 64픽셀 그림을 줄여 써서 판 없이 또렷하게 나온다.
 icon() { # 픽셀 크기, 파일 이름
-    src=assets/icon.png
-    [ "$1" -le 32 ] && src=assets/icon-small.png
-    sips -z "$1" "$1" "$src" --out "$ICONSET/$2" >/dev/null
+    sips -z "$1" "$1" assets/icon.png --out "$ICONSET/$2" >/dev/null
 }
-for size in 16 32 128 256 512; do
+icon 64 icon_32x32@2x.png
+for size in 128 256 512; do
     icon $size "icon_${size}x${size}.png"
     icon $((size * 2)) "icon_${size}x${size}@2x.png"
 done
