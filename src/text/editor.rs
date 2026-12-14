@@ -476,7 +476,9 @@ impl Editor {
         drop(batch);
         let count = matches.len();
         let first = matches[0].start;
-        let starts = matches.into_iter().map(|m| m.start).collect();
+        // into_iter().collect()는 matches의 큰 버퍼를 그대로 물려받으므로 줄여 둔다.
+        let mut starts: Vec<usize> = matches.into_iter().map(|m| m.start).collect();
+        starts.shrink_to_fit();
         let replacement = Replacement::new(starts, removed, searcher.needle_len(), text);
         (self.anchor, self.head) = (first, first);
         self.goal_column = None;
