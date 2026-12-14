@@ -17,8 +17,8 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSColor, NSEvent, NSEventModifierFlags, NSGraphicsContext, NSMenuItem, NSRectFill,
-    NSTextInputClient, NSView,
+    NSColor, NSEvent, NSEventModifierFlags, NSGraphicsContext, NSMenuItem, NSPasteboard,
+    NSPasteboardTypeString, NSRectFill, NSRulerView, NSTextInputClient, NSView,
 };
 use objc2_core_foundation::{
     CFAttributedString, CFBoolean, CFDictionary, CFRetained, CFString, CFType, CGAffineTransform,
@@ -41,6 +41,8 @@ const PAD_X: f64 = 6.0;
 const PAD_Y: f64 = 4.0;
 /// 커서 굵기.
 const CARET_WIDTH: f64 = 2.0;
+/// 줄 번호 좌우 여백.
+const GUTTER_PAD: f64 = 8.0;
 
 /// 입력기가 조합 중인 글자 (예: 한글 "하"를 치는 중).
 struct Marked {
@@ -142,13 +144,42 @@ define_class!(
             self.change(true, Editor::redo);
         }
 
-        /// 실행 취소/다시 실행할 게 없으면 메뉴를 흐리게 한다.
+        #[unsafe(method(copy:))]
+        fn copy(&self, _sender: Option<&AnyObject>) {
+            let text = self.ivars().editor.borrow().selected_text();
+            if !text.is_empty() {
+                set_clipboard(&text);
+            }
+        }
+
+        #[unsafe(method(cut:))]
+        fn cut(&self, _sender: Option<&AnyObject>) {
+            let text = self.ivars().editor.borrow().selected_text();
+            if !text.is_empty() {
+                set_clipboard(&text);
+                self.change(true, |e| e.paste(""));
+            }
+        }
+
+        #[unsafe(method(paste:))]
+        fn paste(&self, _sender: Option<&AnyObject>) {
+            // SAFETY: AppKit이 정의한 상수를 읽기만 한다.
+            let kind = unsafe { NSPasteboardTypeString };
+            if let Some(text) = NSPasteboard::generalPasteboard().stringForType(kind) {
+                self.commit_marked_text();
+                let text = text.to_string();
+                self.change(true, |e| e.paste(&text));
+            }
+        }
+
+        /// 할 수 없는 편집 메뉴는 흐리게 한다.
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
             let editor = self.ivars().editor.borrow();
             match item.action() {
                 Some(s) if s == sel!(undo:) => editor.can_undo(),
                 Some(s) if s == sel!(redo:) => editor.can_redo(),
+                Some(s) if s == sel!(copy:) || s == sel!(cut:) => editor.has_selection(),
                 _ => true,
             }
         }
@@ -305,8 +336,108 @@ impl EditorView {
         iv.marked.replace(None);
         iv.editor.replace(Editor::new(buffer));
         self.update_frame_size();
+        self.update_ruler_thickness();
         self.scrollPoint(NSPoint::new(0.0, 0.0));
         self.setNeedsDisplay(true);
+    }
+
+    // ── 줄 번호 ────────────────────────────────────────────
+
+    fn ruler(&self) -> Option<Retained<NSRulerView>> {
+        self.enclosingScrollView()?.verticalRulerView()
+    }
+
+    /// 줄 번호 자릿수에 맞춰 눈금자 너비를 정한다 (자릿수가 바뀔 때만 바뀜).
+    pub fn update_ruler_thickness(&self) {
+        let Some(ruler) = self.ruler() else {
+            return;
+        };
+        let iv = self.ivars();
+        let digits = iv
+            .editor
+            .borrow()
+            .buffer()
+            .line_count()
+            .to_string()
+            .len()
+            .max(2);
+        let thickness = (digits as f64 * iv.char_width + 2.0 * GUTTER_PAD).ceil();
+        if thickness != ruler.ruleThickness() {
+            ruler.setRuleThickness(thickness);
+        }
+    }
+
+    /// 눈금자(`ruler`)에 보이는 줄의 번호를 오른쪽 정렬로 그린다. 커서 줄은 진하게.
+    pub fn draw_line_numbers(&self, ruler: &NSView, dirty: NSRect) {
+        let iv = self.ivars();
+        NSColor::textBackgroundColor().setFill();
+        NSRectFill(dirty);
+        let bounds = ruler.bounds();
+        NSColor::separatorColor().setFill();
+        NSRectFill(NSRect::new(
+            NSPoint::new(bounds.size.width - 1.0, dirty.origin.y),
+            NSSize::new(1.0, dirty.size.height),
+        ));
+
+        let Some(ns_ctx) = NSGraphicsContext::currentContext() else {
+            return;
+        };
+        let cg = ns_ctx.CGContext();
+        let lh = iv.line_height;
+        // 눈금자 좌표 → 텍스트 뷰 좌표로 바꿔 보이는 줄 범위를 구한다.
+        let dirty_in_editor = self.convertRect_fromView(dirty, Some(ruler));
+        let top_in_editor = dirty_in_editor.origin.y;
+        let bottom_in_editor = top_in_editor + dirty_in_editor.size.height;
+        let (line_count, head_line) = {
+            let editor = iv.editor.borrow();
+            let buffer = editor.buffer();
+            (buffer.line_count(), buffer.line_of_offset(editor.head()))
+        };
+        let first = ((top_in_editor - PAD_Y) / lh).floor().max(0.0) as usize;
+        let end = ((bottom_in_editor - PAD_Y) / lh).ceil().max(0.0) as usize;
+        let end = end.min(line_count);
+        // 눈금자가 뒤집힌 좌표계인지에 따라 글자 방향을 맞춘다.
+        let d = if ruler.isFlipped() { -1.0 } else { 1.0 };
+        CGContext::set_text_matrix(
+            Some(&cg),
+            CGAffineTransform {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d,
+                tx: 0.0,
+                ty: 0.0,
+            },
+        );
+
+        for line in first..end {
+            let top = PAD_Y + line as f64 * lh;
+            let baseline_in_editor = NSPoint::new(0.0, top + iv.ascent);
+            let baseline = ruler
+                .convertPoint_fromView(baseline_in_editor, Some(self))
+                .y;
+            let label = make_line(&(line + 1).to_string(), &iv.attributes);
+            // SAFETY: 유효한 줄. 상승/하강 값은 필요 없으므로 null을 넘긴다.
+            let width = unsafe {
+                label.typographic_bounds(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if line == head_line {
+                NSColor::textColor().set();
+            } else {
+                NSColor::secondaryLabelColor().set();
+            }
+            CGContext::set_text_position(
+                Some(&cg),
+                bounds.size.width - GUTTER_PAD - width,
+                baseline,
+            );
+            // SAFETY: 현재 그리기 중인 유효한 컨텍스트.
+            unsafe { label.draw(&cg) };
+        }
     }
 
     /// 진단용: 커서 줄의 실제 내용과 조합 상태를 찍는다.
@@ -351,6 +482,7 @@ impl EditorView {
         if edited {
             self.grow_width_for_caret_line();
             self.update_frame_size();
+            self.update_ruler_thickness();
             if let Some(window) = self.window() {
                 window.setDocumentEdited(self.ivars().editor.borrow().is_modified());
             }
@@ -361,6 +493,9 @@ impl EditorView {
     /// 다시 그리고, 필요하면 커서가 보이게 스크롤한다.
     fn refresh(&self, reveal_caret: bool) {
         self.setNeedsDisplay(true);
+        if let Some(ruler) = self.ruler() {
+            ruler.setNeedsDisplay(true);
+        }
         if reveal_caret {
             let mut rect = self.caret_rect();
             // 커서 둘레에 약간 여유를 둔다.
@@ -703,6 +838,14 @@ impl EditorView {
             NSSize::new(CARET_WIDTH, lh),
         ));
     }
+}
+
+/// 시스템 클립보드에 글자를 넣는다.
+fn set_clipboard(text: &str) {
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    // SAFETY: AppKit이 정의한 상수를 읽기만 한다.
+    pasteboard.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
 }
 
 /// 진단용 입력기 로그를 켰는지 (환경 변수 `BARIM_IME_LOG`).

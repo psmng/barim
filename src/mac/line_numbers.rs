@@ -1,0 +1,51 @@
+//! 줄 번호: 스크롤 뷰의 세로 눈금자(NSRulerView) 자리에 그린다.
+//!
+//! 눈금자는 스크롤 뷰가 관리하므로 가로로 스크롤해도 왼쪽에 고정되고,
+//! 세로로 스크롤하면 AppKit이 알아서 다시 그리라고 한다. 실제 숫자 그리기는
+//! 글꼴과 줄 높이를 아는 텍스트 뷰에 맡긴다.
+
+use objc2::rc::Retained;
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{NSRulerOrientation, NSRulerView, NSScrollView};
+use objc2_foundation::{NSObjectProtocol, NSRect};
+
+use super::editor_view::EditorView;
+
+pub struct Ivars {
+    editor: Retained<EditorView>,
+}
+
+define_class!(
+    #[unsafe(super(NSRulerView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "BarimLineNumberRuler"]
+    #[ivars = Ivars]
+    pub struct LineNumberRuler;
+
+    unsafe impl NSObjectProtocol for LineNumberRuler {}
+
+    impl LineNumberRuler {
+        #[unsafe(method(drawHashMarksAndLabelsInRect:))]
+        fn draw_labels(&self, dirty: NSRect) {
+            self.ivars().editor.draw_line_numbers(self, dirty);
+        }
+    }
+);
+
+impl LineNumberRuler {
+    /// 스크롤 뷰에 줄 번호 눈금자를 달고 텍스트 뷰와 연결한다.
+    pub fn install(mtm: MainThreadMarker, scroll: &NSScrollView, editor: &Retained<EditorView>) {
+        let this = Self::alloc(mtm).set_ivars(Ivars {
+            editor: editor.clone(),
+        });
+        // SAFETY: NSRulerView의 지정 초기화 메서드.
+        let ruler: Retained<Self> = unsafe {
+            msg_send![super(this), initWithScrollView: scroll, orientation: NSRulerOrientation::VerticalRuler]
+        };
+        ruler.setClientView(Some(editor));
+        scroll.setVerticalRulerView(Some(&ruler));
+        scroll.setHasVerticalRuler(true);
+        scroll.setRulersVisible(true);
+        editor.update_ruler_thickness();
+    }
+}

@@ -22,6 +22,7 @@ use objc2_foundation::{
 };
 
 use super::editor_view::EditorView;
+use super::line_numbers::LineNumberRuler;
 use super::menu;
 
 /// 첫 창의 기본 크기 (포인트 단위).
@@ -337,6 +338,7 @@ fn new_main_window(mtm: MainThreadMarker) -> (Retained<NSWindow>, Retained<Edito
 
     let editor = EditorView::new(mtm);
     scroll.setDocumentView(Some(&editor));
+    LineNumberRuler::install(mtm, &scroll, &editor);
     window.setContentView(Some(&scroll));
     window.makeFirstResponder(Some(&editor));
     window.center();
