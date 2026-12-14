@@ -4,6 +4,7 @@ mod buffer;
 mod editor;
 pub mod encoding;
 pub mod file;
+pub mod highlight;
 mod history;
 pub mod layout;
 mod line_index;
