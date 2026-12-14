@@ -134,10 +134,8 @@ impl Syntax {
             }
             let rest = &line[i..];
 
-            let comment_ok = !self.comment_after_space
-                || i == 0
-                || bytes[i - 1] == b' '
-                || bytes[i - 1] == b'\t';
+            let comment_ok =
+                !self.comment_after_space || i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b';');
             if comment_ok && self.line_comments.iter().any(|c| rest.starts_with(c)) {
                 push(&mut spans, i..line.len(), Kind::Comment);
                 return (spans, State::Normal);
@@ -162,8 +160,8 @@ impl Syntax {
                 let body = i + rule.open.len();
                 let (end, closed) = scan_string(line, body, rule);
                 if rule.short && !is_char_literal(&line[body..], rule.close) {
-                    // 'a 같은 수명 표시: 글자 하나만 넘긴다.
-                    i += rule.open.len();
+                    // 'a, 'static 같은 수명 표시: 따옴표와 이름을 칠하지 않고 넘긴다.
+                    i = body + word_len(&line[body..], |c| c.is_alphanumeric() || c == '_');
                     continue;
                 }
                 push(&mut spans, i..end, Kind::String);
@@ -843,6 +841,8 @@ mod tests {
         let line = r"fn f<'a, 'b>(x: &'a str) -> char { '\'' }";
         let (k, _) = kinds(rs, line, State::Normal);
         assert_eq!(k, [("fn", Keyword), (r"'\''", String)]);
+        let (k, _) = kinds(rs, "x: &'static str", State::Normal);
+        assert!(k.is_empty());
     }
 
     #[test]
@@ -850,6 +850,8 @@ mod tests {
         let sh = syntax("sh");
         let (k, _) = kinds(sh, "echo $# ${name#x} # 진짜 주석", State::Normal);
         assert_eq!(k, [("echo", Kind::Keyword), ("# 진짜 주석", Kind::Comment)]);
+        let (k, _) = kinds(sh, "ls;# 주석", State::Normal);
+        assert_eq!(k, [("# 주석", Kind::Comment)]);
     }
 
     #[test]
