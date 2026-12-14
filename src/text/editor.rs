@@ -360,6 +360,19 @@ impl Editor {
         self.replace(self.selection(), text, kind, (self.anchor, self.head));
     }
 
+    /// 지정한 범위를 글자로 바꾼다. 입력기가 앞 글자를 고쳐 쓸 때 쓴다
+    /// (예: 한글 두벌식이 "ㅎ"을 "하"로 바꿈). 이어서 치는 글자로 취급해 묶는다.
+    pub fn replace_range(&mut self, range: Range<usize>, text: &str) {
+        let start = self.clamp_to_boundary(range.start);
+        let end = self.clamp_to_boundary(range.end.max(start));
+        let kind = if text.contains('\n') {
+            Kind::Other
+        } else {
+            Kind::Typing
+        };
+        self.replace(start..end, text, kind, (self.anchor, self.head));
+    }
+
     /// 이 문서의 줄바꿈 방식("\n" 또는 "\r\n")으로 줄을 바꾼다.
     pub fn insert_newline(&mut self) {
         self.insert(self.newline);
@@ -675,6 +688,53 @@ mod tests {
             e.redo();
         }
         assert_eq!(e.buffer().text(), last);
+    }
+
+    /// 입력기가 앞 글자를 바꿔 넣는 방식(ㅎ → 하 → 한, 다음 글자에서 받침 이동).
+    #[test]
+    fn ime_replacement_composes_korean() {
+        let mut e = editor("");
+        e.insert("ㅎ");
+        e.replace_range(0..3, "하");
+        e.replace_range(0..3, "한");
+        e.insert("ㄱ");
+        e.replace_range(3..6, "그");
+        e.replace_range(3..6, "글");
+        assert_eq!(e.buffer().text(), "한글");
+        assert_eq!(e.head(), 6);
+        // 받침이 다음 글자로 넘어가는 경우: "감" + ㅏ → "가마"
+        e.insert(" ");
+        e.insert("감");
+        e.replace_range(7..10, "가마");
+        assert_eq!(e.buffer().text(), "한글 가마");
+        // 이어서 친 글자이므로 실행 취소 한 번에 모두 되돌아간다.
+        e.undo();
+        assert_eq!(e.buffer().text(), "");
+        e.redo();
+        assert_eq!(e.buffer().text(), "한글 가마");
+    }
+
+    /// 이번에 친 글자가 아니라 원래 있던 글자를 바꾸면 되돌릴 때 원래 글자가 살아난다.
+    #[test]
+    fn replacing_existing_char_restores_it_on_undo() {
+        let mut e = editor("하");
+        e.set_cursor(3, false);
+        e.replace_range(0..3, "한");
+        assert_eq!(e.buffer().text(), "한");
+        e.undo();
+        assert_eq!(e.buffer().text(), "하");
+    }
+
+    #[test]
+    fn ime_replacement_in_middle_of_text() {
+        let mut e = editor("앞뒤");
+        e.set_cursor(3, false);
+        e.insert("ㄴ");
+        e.replace_range(3..6, "나");
+        assert_eq!(e.buffer().text(), "앞나뒤");
+        assert_eq!(e.head(), 6);
+        e.undo();
+        assert_eq!(e.buffer().text(), "앞뒤");
     }
 
     #[test]

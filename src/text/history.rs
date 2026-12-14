@@ -126,6 +126,17 @@ fn merge(last: &mut Edit, next: &Edit, kind: Kind) -> bool {
             last.inserted.push_str(&next.inserted);
             true
         }
+        // 방금 친 글자의 끝부분을 고쳐 쓰는 경우 (입력기가 "ㅎ"을 "하"로 바꿈).
+        Kind::Typing
+            if next.offset >= last.offset
+                && next.offset + next.deleted.len() == last.offset + last.inserted.len()
+                && last.inserted.ends_with(next.deleted.as_str()) =>
+        {
+            let keep = last.inserted.len() - next.deleted.len();
+            last.inserted.truncate(keep);
+            last.inserted.push_str(&next.inserted);
+            true
+        }
         Kind::DeleteBackward
             if next.inserted.is_empty()
                 && last.inserted.is_empty()

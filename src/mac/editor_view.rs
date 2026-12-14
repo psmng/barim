@@ -160,7 +160,12 @@ define_class!(
             let text = string_of(string);
             ime_log(format_args!("insertText {text:?} replacement={}", fmt_range(replacement)));
             self.ivars().marked.replace(None);
-            self.change(true, |e| e.insert(&text));
+            // macOS 한글 입력기는 밑줄 조합 대신 앞 글자를 바꿔 넣기도 한다 (ㅎ → 하 → 한).
+            let range = self.doc_range_of(replacement);
+            self.change(true, |e| match range {
+                Some(range) => e.replace_range(range, &text),
+                None => e.insert(&text),
+            });
         }
 
         #[unsafe(method(doCommandBySelector:))]
@@ -177,8 +182,10 @@ define_class!(
                 fmt_range(selected),
                 fmt_range(replacement)
             ));
-            // 조합을 시작할 때 선택된 글자가 있으면 지운다 (덮어쓰기).
-            if self.ivars().editor.borrow().has_selection() {
+            // 바꿔 넣을 범위가 있으면 그 글자를, 없으면 선택된 글자를 지우고 조합을 시작한다.
+            if let Some(range) = self.doc_range_of(replacement) {
+                self.change(true, |e| e.replace_range(range, ""));
+            } else if self.ivars().editor.borrow().has_selection() {
                 self.change(true, |e| e.insert(""));
             }
             let marked = (!text.is_empty()).then_some(Marked { text, caret: selected.location });
@@ -218,10 +225,10 @@ define_class!(
         fn attributed_substring(
             &self,
             range: NSRange,
-            _actual: NSRangePointer,
+            actual: NSRangePointer,
         ) -> Option<Retained<NSAttributedString>> {
             ime_log(format_args!("attributedSubstring {}", fmt_range(range)));
-            None
+            self.substring_for(range, actual)
         }
 
         #[unsafe(method_id(validAttributesForMarkedText))]
@@ -533,6 +540,53 @@ impl EditorView {
         };
         let start = utf16(sel.start);
         (start, utf16(sel.end) - start)
+    }
+
+    /// 입력기가 쓰는 "커서 줄 안 UTF-16 범위"를 문서 바이트 범위로 바꾼다.
+    /// 범위가 없거나(NSNotFound) 줄을 벗어나면 None, 끝만 넘치면 줄 끝까지.
+    fn doc_range_of(&self, range: NSRange) -> Option<std::ops::Range<usize>> {
+        if range.location == NSNotFound as NSUInteger {
+            return None;
+        }
+        let editor = self.ivars().editor.borrow();
+        let buffer = editor.buffer();
+        let line = buffer.line_range(buffer.line_of_offset(editor.head()));
+        let text = buffer.slice(line.clone());
+        let byte_at = |utf16: usize| {
+            let mut seen = 0;
+            for (i, ch) in text.char_indices() {
+                if seen >= utf16 {
+                    return Some(i);
+                }
+                seen += ch.len_utf16();
+            }
+            (seen >= utf16).then_some(text.len())
+        };
+        let start = byte_at(range.location)?;
+        let end = byte_at(range.location.saturating_add(range.length)).unwrap_or(text.len());
+        Some(line.start + start..line.start + end)
+    }
+
+    /// 입력기에 커서 줄의 글자를 알려 준다. 한글 입력기는 이걸로 앞 글자를 확인하며,
+    /// 못 받으면 자모를 합치지 않고 하나씩 넣는다.
+    fn substring_for(
+        &self,
+        range: NSRange,
+        actual: NSRangePointer,
+    ) -> Option<Retained<NSAttributedString>> {
+        let doc_range = self.doc_range_of(range)?;
+        let text = self.ivars().editor.borrow().buffer().slice(doc_range);
+        if text.is_empty() {
+            return None;
+        }
+        if !actual.is_null() {
+            let len = text.encode_utf16().count();
+            // SAFETY: null이 아니면 AppKit이 준 유효한 출력 포인터.
+            unsafe { *actual = NSRange::new(range.location, len) };
+        }
+        Some(NSAttributedString::from_nsstring(&NSString::from_str(
+            &text,
+        )))
     }
 
     /// 마우스 위치의 문서 오프셋.
