@@ -337,7 +337,9 @@ impl EditorView {
         iv.editor.replace(Editor::new(buffer));
         self.update_frame_size();
         self.update_ruler_thickness();
-        self.scrollPoint(NSPoint::new(0.0, 0.0));
+        // 문서 맨 앞으로. scrollPoint(0,0)는 클립 뷰의 여백(줄 번호 폭)을 무시하고
+        // 본문 왼쪽을 줄 번호 밑에 숨기므로, 여백을 반영하는 scrollRectToVisible을 쓴다.
+        self.scrollRectToVisible(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0)));
         self.setNeedsDisplay(true);
     }
 
@@ -370,6 +372,7 @@ impl EditorView {
     /// 눈금자(`ruler`)에 보이는 줄의 번호를 오른쪽 정렬로 그린다. 커서 줄은 진하게.
     pub fn draw_line_numbers(&self, ruler: &NSView, dirty: NSRect) {
         let iv = self.ivars();
+        let dirty = intersect(dirty, ruler.bounds());
         NSColor::textBackgroundColor().setFill();
         NSRectFill(dirty);
         let bounds = ruler.bounds();
@@ -838,6 +841,18 @@ impl EditorView {
             NSSize::new(CARET_WIDTH, lh),
         ));
     }
+}
+
+/// 두 사각형의 겹치는 부분 (안 겹치면 크기 0).
+fn intersect(a: NSRect, b: NSRect) -> NSRect {
+    let x0 = a.origin.x.max(b.origin.x);
+    let y0 = a.origin.y.max(b.origin.y);
+    let x1 = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
+    let y1 = (a.origin.y + a.size.height).min(b.origin.y + b.size.height);
+    NSRect::new(
+        NSPoint::new(x0, y0),
+        NSSize::new((x1 - x0).max(0.0), (y1 - y0).max(0.0)),
+    )
 }
 
 /// 시스템 클립보드에 글자를 넣는다.
