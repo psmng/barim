@@ -40,7 +40,7 @@ pub fn load(path: &Path, forced: Option<Encoding>, codec: &dyn Codec) -> io::Res
         }
         Err(bytes) => bytes,
     };
-    // 짐작이 틀렸으면 다른 한국어·일본어 인코딩을 차례로, 끝으로 ISO 8859-1.
+    // 짐작이 틀렸으면 CP949를 한 번 더, 끝으로 ISO 8859-1.
     let mut bytes = bytes;
     for other in FALLBACKS.into_iter().filter(|&e| e != guess) {
         match encoding::decode(bytes, other, codec) {
@@ -52,8 +52,9 @@ pub fn load(path: &Path, forced: Option<Encoding>, codec: &dyn Codec) -> io::Res
     Ok(loaded(text, Encoding::Latin1))
 }
 
-/// 판별한 인코딩으로 못 읽을 때 차례로 해 볼 인코딩.
-const FALLBACKS: [Encoding; 3] = [Encoding::Cp949, Encoding::ShiftJis, Encoding::EucJp];
+/// 판별한 인코딩으로 못 읽을 때 해 볼 인코딩. (macOS의 EUC-JP 변환기는 잘못된
+/// 바이트도 받아들여서, 여기 넣으면 서유럽 글이 EUC-JP로 열려 저장할 때 바뀐다.)
+const FALLBACKS: [Encoding; 1] = [Encoding::Cp949];
 
 fn loaded(text: String, encoding: Encoding) -> Loaded {
     Loaded {

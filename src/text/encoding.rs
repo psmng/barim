@@ -366,7 +366,8 @@ impl Cp949Stats {
     }
 }
 
-/// CP949 바이트 모양(ASCII, 또는 (81–FE)(41–5A, 61–7A, 81–FE))이면 영역 통계.
+/// CP949 바이트 모양이면 영역 통계. ASCII, 또는 확장 영역 (81–C6)(41–5A, 61–7A, 81–FE),
+/// 또는 (C7–FE)(A1–FE).
 fn cp949_stats(bytes: &[u8]) -> Option<Cp949Stats> {
     let mut stats = Cp949Stats::default();
     let mut i = 0;
@@ -376,11 +377,13 @@ fn cp949_stats(bytes: &[u8]) -> Option<Cp949Stats> {
             i += 1;
             continue;
         }
-        if !(0x81..=0xFE).contains(&b) {
-            return None;
-        }
         let t = *bytes.get(i + 1)?;
-        if !matches!(t, 0x41..=0x5A | 0x61..=0x7A | 0x81..=0xFE) {
+        let valid = match b {
+            0x81..=0xC6 => matches!(t, 0x41..=0x5A | 0x61..=0x7A | 0x81..=0xFE),
+            0xC7..=0xFE => (0xA1..=0xFE).contains(&t),
+            _ => false,
+        };
+        if !valid {
             return None;
         }
         stats.pairs += 1;
@@ -402,21 +405,30 @@ fn cp949_stats(bytes: &[u8]) -> Option<Cp949Stats> {
     Some(stats)
 }
 
-/// Shift_JIS(CP932) 바이트 모양: ASCII, 반각 가나(A1–DF),
-/// 또는 (81–9F, E0–FC)(40–7E, 80–FC).
+/// Shift_JIS(CP932) 같은지: 바이트 모양이 ASCII, 반각 가나(A1–DF),
+/// (81–9F, E0–FC)(40–7E, 80–FC)이고, 2바이트 글자의 절반 이상이 81–9F로 시작한다.
+/// 일본어 글은 가나(82, 83)와 자주 쓰는 한자(88–9F)가 대부분이다. 서유럽 글의
+/// 악센트 글자(à–ü = E0–FC)도 모양은 맞지만 81–9F로는 시작하지 않는다.
 fn looks_like_shift_jis(bytes: &[u8]) -> bool {
+    let (mut pairs, mut common) = (0, 0);
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
             0x00..=0x7F | 0xA1..=0xDF => i += 1,
-            0x81..=0x9F | 0xE0..=0xFC => match bytes.get(i + 1) {
-                Some(0x40..=0x7E | 0x80..=0xFC) => i += 2,
+            lead @ (0x81..=0x9F | 0xE0..=0xFC) => match bytes.get(i + 1) {
+                Some(0x40..=0x7E | 0x80..=0xFC) => {
+                    pairs += 1;
+                    if lead <= 0x9F {
+                        common += 1;
+                    }
+                    i += 2;
+                }
                 _ => return false,
             },
             _ => return false,
         }
     }
-    true
+    pairs > 0 && common * 2 >= pairs
 }
 
 #[cfg(test)]
@@ -543,6 +555,14 @@ pub(crate) mod tests {
             .flat_map(u16::to_le_bytes)
             .collect();
         assert_eq!(Encoding::detect(&le), Encoding::Utf16Le);
+    }
+
+    #[test]
+    fn western_text_stays_latin1() {
+        for text in ["Noël", "naïve informações", "über Straße", "café olé"] {
+            let bytes: Vec<u8> = text.chars().map(|c| c as u32 as u8).collect();
+            assert_eq!(Encoding::detect(&bytes), Encoding::Latin1, "{text}");
+        }
     }
 
     #[test]
