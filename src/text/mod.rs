@@ -11,4 +11,4 @@ mod line_index;
 pub mod search;
 
 pub use buffer::Buffer;
-pub use editor::{Editor, Motion};
+pub use editor::{Editor, Motion, Selection};

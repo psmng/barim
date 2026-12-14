@@ -4,7 +4,7 @@ use barim::text::encoding::Encoding;
 use objc2::rc::Retained;
 use objc2::runtime::Sel;
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
-use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
+use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
 use objc2_foundation::{NSString, ns_string};
 
 use super::recent_menu;
@@ -70,6 +70,25 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
             Some(("선택한 내용으로 찾기", sel!(useSelectionForFind:), "e")),
         ],
     );
+
+    // 다중 커서. ↑/↓는 AppKit 기능 키 글자(NSUpArrowFunctionKey 등)로 단다.
+    let selection_menu = add_submenu(
+        &bar,
+        mtm,
+        ns_string!("선택"),
+        &[
+            Some(("다음 일치 항목도 선택", sel!(addNextOccurrence:), "d")),
+            Some(("위에 커서 추가", sel!(addCursorAbove:), "\u{F700}")),
+            Some(("아래에 커서 추가", sel!(addCursorBelow:), "\u{F701}")),
+        ],
+    );
+    for index in [1, 2] {
+        if let Some(item) = selection_menu.itemAtIndex(index) {
+            item.setKeyEquivalentModifierMask(
+                NSEventModifierFlags::Option | NSEventModifierFlags::Command,
+            );
+        }
+    }
 
     let window_menu = add_submenu(
         &bar,

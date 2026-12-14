@@ -37,6 +37,9 @@ pub struct Buffer {
     original_lines: LineIndex,
     added_lines: LineIndex,
     pieces: Vec<Piece>,
+    /// piece마다 그 piece 끝까지의 (바이트 수, 줄바꿈 수) 누적값. 위치나 줄로
+    /// piece를 이분 탐색하므로, piece가 수십만 개여도 찾기가 빠르다.
+    ends: Vec<(usize, usize)>,
     len: usize,
     newlines: usize,
     /// 마지막으로 물어본 뒤 고친 곳 중 가장 앞 위치 (구문 강조 기억을 버릴 곳).
@@ -44,6 +47,12 @@ pub struct Buffer {
 }
 
 /// piece가 이보다 많아지면 `replace_many`가 문서를 한 덩어리로 다시 만든다.
+/// 찾기는 이분 탐색이라 piece가 많아도 빠르지만, 편집 한 번마다 누적값을
+/// 고치는 비용과 메모리(piece당 48바이트)는 piece 수에 비례한다.
+#[cfg(not(test))]
+const COMPACT_PIECES: usize = 1 << 20;
+/// 시험에서는 작게 잡아 합치기와 piece가 많은 상태를 둘 다 빨리 시험한다.
+#[cfg(test)]
 const COMPACT_PIECES: usize = 8192;
 
 /// `replace_many`가 훑는 위치: `old[piece]`의 `inner` 바이트째 = 문서의 `pos`.
@@ -92,16 +101,36 @@ impl Buffer {
                 newlines,
             }]
         };
-        Self {
+        let mut buffer = Self {
             original,
             added: Vec::new(),
             original_lines,
             added_lines: LineIndex::default(),
             pieces,
+            ends: Vec::new(),
             len,
             newlines,
             changed_from: None,
+        };
+        buffer.reindex_from(0);
+        buffer
+    }
+
+    /// `from`번째 piece부터 누적값을 다시 계산한다.
+    fn reindex_from(&mut self, from: usize) {
+        self.ends.truncate(from);
+        let (mut bytes, mut lines) = self.ends.last().copied().unwrap_or((0, 0));
+        self.ends.reserve(self.pieces.len() - from);
+        for p in &self.pieces[from..] {
+            bytes += p.len;
+            lines += p.newlines;
+            self.ends.push((bytes, lines));
         }
+    }
+
+    /// `i`번째 piece가 시작하는 (문서 위치, 앞선 줄바꿈 수).
+    fn piece_start(&self, i: usize) -> (usize, usize) {
+        if i == 0 { (0, 0) } else { self.ends[i - 1] }
     }
 
     /// 문서 전체 바이트 길이.
@@ -164,17 +193,24 @@ impl Buffer {
 
     /// `range`에 걸친 바이트 조각을 (문서 위치, 조각) 쌍으로 차례로 돌려준다. 복사 없음.
     pub fn chunks_in(&self, range: Range<usize>) -> impl Iterator<Item = (usize, &[u8])> {
-        let mut pos = 0;
-        self.chunks().filter_map(move |c| {
-            let (cs, ce) = (pos, pos + c.len());
-            pos = ce;
-            if ce <= range.start || cs >= range.end {
-                return None;
-            }
-            let a = range.start.max(cs);
-            let b = range.end.min(ce);
-            Some((a, &c[a - cs..b - cs]))
-        })
+        let first = self.locate(range.start).0;
+        let mut pos = self.piece_start(first).0;
+        self.pieces[first..]
+            .iter()
+            .map(|p| self.piece_bytes(p))
+            .map_while(move |c| {
+                let (cs, ce) = (pos, pos + c.len());
+                pos = ce;
+                (cs < range.end).then_some((cs, ce, c))
+            })
+            .filter_map(move |(cs, ce, c)| {
+                if ce <= range.start {
+                    return None;
+                }
+                let a = range.start.max(cs);
+                let b = range.end.min(ce);
+                Some((a, &c[a - cs..b - cs]))
+            })
     }
 
     /// 문서 전체를 String으로. 테스트와 작은 문서용.
@@ -189,14 +225,11 @@ impl Buffer {
     /// `offset`이 들어 있는 piece 번호와 그 piece 안의 위치.
     /// 끝(offset == len)이면 (pieces.len(), 0).
     fn locate(&self, offset: usize) -> (usize, usize) {
-        let mut pos = 0;
-        for (i, p) in self.pieces.iter().enumerate() {
-            if offset < pos + p.len {
-                return (i, offset - pos);
-            }
-            pos += p.len;
+        let i = self.ends.partition_point(|&(end, _)| end <= offset);
+        if i == self.pieces.len() {
+            return (i, 0);
         }
-        (self.pieces.len(), 0)
+        (i, offset - self.piece_start(i).0)
     }
 
     fn byte_at(&self, offset: usize) -> Option<u8> {
@@ -245,6 +278,9 @@ impl Buffer {
         };
         self.pieces[i] = left;
         self.pieces.insert(i + 1, right);
+        let (bytes, lines) = self.piece_start(i);
+        self.ends
+            .insert(i, (bytes + left.len, lines + left.newlines));
         i + 1
     }
 
@@ -268,6 +304,7 @@ impl Buffer {
             if prev.source == Source::Added && prev.start + prev.len == start {
                 prev.len += bytes.len();
                 prev.newlines += newlines;
+                self.reindex_from(i - 1);
                 return;
             }
         }
@@ -278,6 +315,7 @@ impl Buffer {
             newlines,
         };
         self.pieces.insert(i, piece);
+        self.reindex_from(i);
     }
 
     pub fn delete(&mut self, range: Range<usize>) {
@@ -292,6 +330,7 @@ impl Buffer {
         let last = self.split_at(range.end);
         let removed_newlines: usize = self.pieces[first..last].iter().map(|p| p.newlines).sum();
         self.pieces.drain(first..last);
+        self.reindex_from(first);
         self.len -= range.len();
         self.newlines -= removed_newlines;
     }
@@ -341,6 +380,7 @@ impl Buffer {
         self.len = out.iter().map(|p| p.len).sum();
         self.newlines = out.iter().map(|p| p.newlines).sum();
         self.pieces = out;
+        self.reindex_from(0);
         if self.pieces.len() > COMPACT_PIECES {
             self.compact();
         }
@@ -432,21 +472,15 @@ impl Buffer {
         if line == 0 {
             return 0;
         }
-        // line번째 줄은 (line)번째 `\n` 바로 뒤에서 시작한다.
-        let mut remaining = line;
-        let mut pos = 0;
-        for p in &self.pieces {
-            if remaining > p.newlines {
-                remaining -= p.newlines;
-                pos += p.len;
-                continue;
-            }
-            // 이 piece 안의 (remaining)번째 줄바꿈을 색인으로 바로 찾는다.
-            let (buf, index) = self.source(p.source);
-            let nl = index.nth(buf, index.rank(buf, p.start) + remaining - 1);
-            return pos + (nl - p.start) + 1;
-        }
-        unreachable!("전체 줄바꿈 개수가 실제와 다름");
+        // line번째 줄은 (line)번째 `\n` 바로 뒤에서 시작한다. 그 줄바꿈이 든 piece를 찾고,
+        // 그 안의 (remaining)번째 줄바꿈을 색인으로 바로 찾는다.
+        let i = self.ends.partition_point(|&(_, lines)| lines < line);
+        let p = &self.pieces[i];
+        let (pos, before) = self.piece_start(i);
+        let remaining = line - before;
+        let (buf, index) = self.source(p.source);
+        let nl = index.nth(buf, index.rank(buf, p.start) + remaining - 1);
+        pos + (nl - p.start) + 1
     }
 
     /// `line`번째 줄의 바이트 범위 (`\n` 제외).
@@ -464,19 +498,8 @@ impl Buffer {
     pub fn slice(&self, range: Range<usize>) -> String {
         assert!(range.start <= range.end && range.end <= self.len);
         let mut out = Vec::with_capacity(range.len());
-        let mut pos = 0;
-        for c in self.chunks() {
-            let (cs, ce) = (pos, pos + c.len());
-            pos = ce;
-            if ce <= range.start {
-                continue;
-            }
-            if cs >= range.end {
-                break;
-            }
-            let a = range.start.max(cs) - cs;
-            let b = range.end.min(ce) - cs;
-            out.extend_from_slice(&c[a..b]);
+        for (_, c) in self.chunks_in(range) {
+            out.extend_from_slice(c);
         }
         String::from_utf8(out).expect("범위는 글자 경계여야 한다")
     }
@@ -486,21 +509,53 @@ impl Buffer {
         self.slice(self.line_range(line))
     }
 
+    /// `lines` 범위의 줄을 차례로 (줄 시작 위치, 내용(`\n` 제외)) 으로 넘긴다.
+    /// 줄마다 따로 찾지 않고 한 번 훑으므로 수만 줄도 빠르다 (박스 선택용).
+    pub fn for_each_line(&self, lines: Range<usize>, mut f: impl FnMut(usize, &str)) {
+        let lines = lines.start..lines.end.min(self.line_count());
+        if lines.is_empty() {
+            return;
+        }
+        fn text(bytes: &[u8]) -> &str {
+            std::str::from_utf8(bytes).expect("줄은 글자 경계에서 나뉜다")
+        }
+        let mut line = lines.start;
+        let mut start = self.line_start(line);
+        // 여러 piece에 걸친 줄은 여기 모은다.
+        let mut pending: Vec<u8> = Vec::new();
+        for (pos, chunk) in self.chunks_in(start..self.len) {
+            let mut rest = chunk;
+            let mut at = pos;
+            while let Some(i) = rest.iter().position(|&b| b == b'\n') {
+                if pending.is_empty() {
+                    f(start, text(&rest[..i]));
+                } else {
+                    pending.extend_from_slice(&rest[..i]);
+                    f(start, text(&pending));
+                    pending.clear();
+                }
+                line += 1;
+                if line == lines.end {
+                    return;
+                }
+                at += i + 1;
+                start = at;
+                rest = &rest[i + 1..];
+            }
+            pending.extend_from_slice(rest);
+        }
+        // 문서 끝까지 왔으면 지금 줄이 마지막 줄이다.
+        f(start, text(&pending));
+    }
+
     /// 바이트 오프셋이 속한 줄 번호.
     pub fn line_of_offset(&self, offset: usize) -> usize {
         assert!(offset <= self.len);
-        let mut line = 0;
-        let mut pos = 0;
-        for p in &self.pieces {
-            if offset >= pos + p.len {
-                line += p.newlines;
-                pos += p.len;
-                continue;
-            }
-            line += self.newlines_in_prefix(p, offset - pos);
-            break;
+        let (i, inner) = self.locate(offset);
+        match self.pieces.get(i) {
+            Some(p) => self.piece_start(i).1 + self.newlines_in_prefix(p, inner),
+            None => self.newlines,
         }
-        line
     }
 }
 
@@ -645,6 +700,54 @@ mod tests {
             assert_matches(&buf, &model);
         }
     }
+    /// piece가 수천 개인 상태에서도 위치·줄 찾기와 이어지는 편집이 맞다.
+    #[test]
+    fn many_pieces_lookups_and_edits() {
+        let text = "가-b\n".repeat(3000);
+        let mut b = Buffer::from_bytes(text.clone().into_bytes());
+        let edits: Vec<(Range<usize>, &str)> =
+            (0..3000).map(|i| (i * 6 + 3..i * 6 + 4, "+\n")).collect();
+        b.replace_many(&edits);
+        assert!(b.pieces.len() > 6000);
+        let mut model = text.replace('-', "+\n");
+        assert_matches(&b, &model);
+        let mut rng = Rng(7);
+        for _ in 0..200 {
+            let at = random_boundary(&mut rng, &model);
+            if rng.below(2) == 0 {
+                model.insert_str(at, "x\n");
+                b.insert(at, "x\n");
+            } else {
+                let end = random_boundary(&mut rng, &model).min(at + 8);
+                let end = (at..=end)
+                    .rev()
+                    .find(|&e| model.is_char_boundary(e))
+                    .unwrap_or(at);
+                model.replace_range(at..end, "");
+                b.delete(at..end);
+            }
+        }
+        assert_matches(&b, &model);
+    }
+
+    #[test]
+    fn for_each_line_walks_across_pieces() {
+        let mut b = Buffer::from_bytes("첫\n둘째 줄\n\n넷".as_bytes().to_vec());
+        b.insert(4, "가\n나");
+        let model = b.text();
+        let all: Vec<&str> = model.split('\n').collect();
+        for from in 0..all.len() {
+            for to in from..=all.len() + 1 {
+                let mut got = Vec::new();
+                b.for_each_line(from..to, |start, line| got.push((start, line.to_string())));
+                let want: Vec<(usize, String)> = (from..to.min(all.len()))
+                    .map(|i| (b.line_start(i), all[i].to_string()))
+                    .collect();
+                assert_eq!(got, want, "{from}..{to}");
+            }
+        }
+    }
+
     #[test]
     fn longest_line_sees_edits() {
         let mut b = Buffer::from_bytes(b"ab\ncdef\ng".to_vec());
