@@ -1,43 +1,64 @@
-//! 텍스트 영역: 직접 만든 NSView에 보이는 줄만 CoreText로 그린다.
+//! 텍스트 영역: 직접 만든 NSView에 보이는 줄만 CoreText로 그리고,
+//! 키보드·마우스·입력기(IME) 이벤트를 코어 [`Editor`]로 넘긴다.
 //!
 //! NSScrollView 안에 문서 전체 크기의 뷰로 들어가고, AppKit은 스크롤할 때
 //! 새로 드러난 띠(dirty rect)만 다시 그리라고 한다. 그래서 문서가 아무리
 //! 커도 한 번에 그리는 줄은 화면에 보이는 수십 줄뿐이다.
+//!
+//! 입력기 좌표: `NSTextInputClient`가 쓰는 UTF-16 범위는 문서 전체가 아니라
+//! "커서가 있는 줄 안"의 위치로 알려 준다. 수백 MB 문서에서 전체 UTF-16
+//! 위치를 세지 않기 위해서이며, 한글 입력기는 이 범위만으로 충분하다.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
-use barim::text::Buffer;
+use barim::text::layout::{DisplayLine, MAX_DRAW_CHARS, column_at};
+use barim::text::{Buffer, Editor, Motion};
 use objc2::rc::Retained;
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSColor, NSGraphicsContext, NSRectFill, NSView};
+use objc2::runtime::{AnyObject, Sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSColor, NSEvent, NSEventModifierFlags, NSGraphicsContext, NSRectFill, NSTextInputClient,
+    NSView,
+};
 use objc2_core_foundation::{
     CFAttributedString, CFBoolean, CFDictionary, CFRetained, CFString, CFType, CGAffineTransform,
+    CGPoint,
 };
 use objc2_core_graphics::CGContext;
 use objc2_core_text::{
     CTFont, CTFontUIFontType, CTLine, kCTFontAttributeName,
     kCTForegroundColorFromContextAttributeName,
 };
-use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize};
+use objc2_foundation::{
+    NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSObjectProtocol, NSPoint,
+    NSRange, NSRangePointer, NSRect, NSSize, NSString, NSUInteger,
+};
 
 /// 기본 글자 크기 (포인트).
 const FONT_SIZE: f64 = 13.0;
 /// 텍스트 둘레 여백.
 const PAD_X: f64 = 6.0;
 const PAD_Y: f64 = 4.0;
-/// 탭 한 칸의 너비 (글자 수).
-const TAB_WIDTH: usize = 4;
-/// 한 줄에서 그리는 최대 글자 수. 압축된 JS 같은 수 MB짜리 한 줄에서도
-/// 멈추지 않도록 자른다. (가로 스크롤 최적화는 이후 단계)
-const MAX_DRAW_CHARS: usize = 4096;
+/// 커서 굵기.
+const CARET_WIDTH: f64 = 2.0;
+
+/// 입력기가 조합 중인 글자 (예: 한글 "하"를 치는 중).
+struct Marked {
+    text: String,
+    /// 조합 글자 안에서 커서가 있는 UTF-16 위치.
+    caret: usize,
+}
 
 pub struct Ivars {
-    buffer: RefCell<Buffer>,
+    editor: RefCell<Editor>,
+    marked: RefCell<Option<Marked>>,
     /// CoreText 속성: 고정폭 글꼴(사전이 소유) + 색은 현재 그래픽 컨텍스트에서.
     attributes: CFRetained<CFDictionary<CFString, CFType>>,
     line_height: f64,
     ascent: f64,
     char_width: f64,
+    /// 지금까지 본 가장 넓은 줄 (가로 스크롤 폭).
+    content_width: Cell<f64>,
 }
 
 define_class!(
@@ -62,9 +83,129 @@ define_class!(
             true
         }
 
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, dirty: NSRect) {
             self.draw(dirty);
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            // 입력기에 먼저 넘긴다. 글자는 insertText/setMarkedText로,
+            // 방향키 같은 명령은 doCommandBySelector로 돌아온다.
+            self.interpretKeyEvents(&NSArray::from_slice(&[event]));
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            self.commit_marked_text();
+            if let Some(window) = self.window() {
+                window.makeFirstResponder(Some(self));
+            }
+            let offset = self.offset_at_event(event);
+            let extend = event.modifierFlags().contains(NSEventModifierFlags::Shift);
+            let clicks = event.clickCount();
+            self.change(false, |e| match clicks {
+                2 => e.select_word_at(offset),
+                n if n >= 3 => e.select_line_at(offset),
+                _ => e.set_cursor(offset, extend),
+            });
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            self.autoscroll(event);
+            let offset = self.offset_at_event(event);
+            self.change(false, |e| e.set_cursor(offset, true));
+        }
+
+        #[unsafe(method(selectAll:))]
+        fn select_all(&self, _sender: Option<&AnyObject>) {
+            self.change(false, Editor::select_all);
+        }
+    }
+
+    unsafe impl NSTextInputClient for EditorView {
+        #[unsafe(method(insertText:replacementRange:))]
+        fn insert_text(&self, string: &AnyObject, _replacement: NSRange) {
+            let text = string_of(string);
+            self.ivars().marked.replace(None);
+            self.change(true, |e| e.insert(&text));
+        }
+
+        #[unsafe(method(doCommandBySelector:))]
+        fn do_command(&self, selector: Sel) {
+            self.command(selector);
+        }
+
+        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
+        fn set_marked_text(&self, string: &AnyObject, selected: NSRange, _replacement: NSRange) {
+            let text = string_of(string);
+            // 조합을 시작할 때 선택된 글자가 있으면 지운다 (덮어쓰기).
+            if self.ivars().editor.borrow().has_selection() {
+                self.change(true, |e| e.insert(""));
+            }
+            let marked = (!text.is_empty()).then_some(Marked { text, caret: selected.location });
+            self.ivars().marked.replace(marked);
+            self.refresh(true);
+        }
+
+        #[unsafe(method(unmarkText))]
+        fn unmark_text(&self) {
+            self.commit_marked_text();
+        }
+
+        #[unsafe(method(selectedRange))]
+        fn selected_range(&self) -> NSRange {
+            let (start, len) = self.line_local_selection();
+            NSRange::new(start, len)
+        }
+
+        #[unsafe(method(markedRange))]
+        fn marked_range(&self) -> NSRange {
+            let len = self.ivars().marked.borrow().as_ref().map(|m| m.text.encode_utf16().count());
+            match len {
+                Some(len) => NSRange::new(self.line_local_selection().0, len),
+                None => NSRange::new(NSNotFound as NSUInteger, 0),
+            }
+        }
+
+        #[unsafe(method(hasMarkedText))]
+        fn has_marked_text(&self) -> bool {
+            self.ivars().marked.borrow().is_some()
+        }
+
+        #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
+        fn attributed_substring(
+            &self,
+            _range: NSRange,
+            _actual: NSRangePointer,
+        ) -> Option<Retained<NSAttributedString>> {
+            None
+        }
+
+        #[unsafe(method_id(validAttributesForMarkedText))]
+        fn valid_attributes(&self) -> Retained<NSArray<NSAttributedStringKey>> {
+            NSArray::new()
+        }
+
+        /// 입력기 후보 창을 띄울 위치: 커서 자리 (화면 좌표).
+        #[unsafe(method(firstRectForCharacterRange:actualRange:))]
+        fn first_rect(&self, _range: NSRange, _actual: NSRangePointer) -> NSRect {
+            let in_window = self.convertRect_toView(self.caret_rect(), None);
+            match self.window() {
+                Some(window) => window.convertRectToScreen(in_window),
+                None => in_window,
+            }
+        }
+
+        #[unsafe(method(characterIndexForPoint:))]
+        fn character_index(&self, _point: NSPoint) -> NSUInteger {
+            NSNotFound as NSUInteger
         }
     }
 );
@@ -95,11 +236,13 @@ impl EditorView {
         let char_width = measure_width("0000000000", &attributes) / 10.0;
 
         let ivars = Ivars {
-            buffer: RefCell::new(Buffer::new()),
+            editor: RefCell::new(Editor::new(Buffer::new())),
+            marked: RefCell::new(None),
             attributes,
             line_height,
             ascent,
             char_width,
+            content_width: Cell::new(0.0),
         };
         let this = Self::alloc(mtm).set_ivars(ivars);
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(100.0, 100.0));
@@ -109,18 +252,224 @@ impl EditorView {
 
     /// 보여 줄 문서를 바꾸고 뷰 크기를 문서에 맞춘다.
     pub fn set_buffer(&self, buffer: Buffer) {
+        let iv = self.ivars();
         // 바이트 길이로 어림하므로 한글 줄은 실제보다 넓게 잡힌다 (스크롤 여유가 조금 남을 뿐).
         let longest = buffer.longest_original_line().min(MAX_DRAW_CHARS);
-        let iv = self.ivars();
-        let size = NSSize::new(
-            (longest as f64 * iv.char_width + 2.0 * PAD_X).ceil(),
-            buffer.line_count() as f64 * iv.line_height + 2.0 * PAD_Y,
-        );
-        *iv.buffer.borrow_mut() = buffer;
-        self.setFrameSize(size);
+        iv.content_width
+            .set((longest as f64 * iv.char_width + 2.0 * PAD_X).ceil());
+        iv.marked.replace(None);
+        iv.editor.replace(Editor::new(buffer));
+        self.update_frame_size();
         self.scrollPoint(NSPoint::new(0.0, 0.0));
         self.setNeedsDisplay(true);
     }
+
+    // ── 편집 ──────────────────────────────────────────────
+
+    /// 편집 상태를 바꾸고 화면을 갱신한다. `edited`면 문서 내용이 바뀐 것.
+    fn change(&self, edited: bool, f: impl FnOnce(&mut Editor)) {
+        f(&mut self.ivars().editor.borrow_mut());
+        if edited {
+            self.grow_width_for_caret_line();
+            self.update_frame_size();
+            if let Some(window) = self.window() {
+                window.setDocumentEdited(true);
+            }
+        }
+        self.refresh(true);
+    }
+
+    /// 다시 그리고, 필요하면 커서가 보이게 스크롤한다.
+    fn refresh(&self, reveal_caret: bool) {
+        self.setNeedsDisplay(true);
+        if reveal_caret {
+            let mut rect = self.caret_rect();
+            // 커서 둘레에 약간 여유를 둔다.
+            rect.origin.x -= self.ivars().char_width * 2.0;
+            rect.size.width += self.ivars().char_width * 4.0;
+            self.scrollRectToVisible(rect);
+        }
+    }
+
+    /// 조합 중인 글자를 그대로 확정해 넣는다 (클릭 등으로 조합이 끊길 때).
+    fn commit_marked_text(&self) {
+        let marked = self.ivars().marked.take();
+        if let Some(m) = marked {
+            self.change(true, |e| e.insert(&m.text));
+            if let Some(ctx) = self.inputContext() {
+                ctx.discardMarkedText();
+            }
+        }
+    }
+
+    fn command(&self, selector: Sel) {
+        use Motion::*;
+        let page = (self.visibleRect().size.height / self.ivars().line_height).max(1.0) as usize;
+
+        // 이동 명령: (셀렉터, 이동, 선택 늘리기)
+        let motions: [(Sel, Motion, bool); 32] = [
+            (sel!(moveLeft:), Left, false),
+            (sel!(moveRight:), Right, false),
+            (sel!(moveUp:), Up, false),
+            (sel!(moveDown:), Down, false),
+            (sel!(moveWordLeft:), WordLeft, false),
+            (sel!(moveWordRight:), WordRight, false),
+            (sel!(moveToBeginningOfLine:), LineStart, false),
+            (sel!(moveToLeftEndOfLine:), LineStart, false),
+            (sel!(moveToEndOfLine:), LineEnd, false),
+            (sel!(moveToRightEndOfLine:), LineEnd, false),
+            (sel!(moveToBeginningOfDocument:), DocStart, false),
+            (sel!(moveToEndOfDocument:), DocEnd, false),
+            // Home/End 키: Notepad++·사쿠라처럼 줄 처음/끝으로 (macOS 기본은 문서 스크롤)
+            (sel!(scrollToBeginningOfDocument:), LineStart, false),
+            (sel!(scrollToEndOfDocument:), LineEnd, false),
+            (sel!(pageUp:), LinesUp(page), false),
+            (sel!(pageDown:), LinesDown(page), false),
+            (sel!(scrollPageUp:), LinesUp(page), false),
+            (sel!(scrollPageDown:), LinesDown(page), false),
+            (sel!(moveLeftAndModifySelection:), Left, true),
+            (sel!(moveRightAndModifySelection:), Right, true),
+            (sel!(moveUpAndModifySelection:), Up, true),
+            (sel!(moveDownAndModifySelection:), Down, true),
+            (sel!(moveWordLeftAndModifySelection:), WordLeft, true),
+            (sel!(moveWordRightAndModifySelection:), WordRight, true),
+            (
+                sel!(moveToBeginningOfLineAndModifySelection:),
+                LineStart,
+                true,
+            ),
+            (
+                sel!(moveToLeftEndOfLineAndModifySelection:),
+                LineStart,
+                true,
+            ),
+            (sel!(moveToEndOfLineAndModifySelection:), LineEnd, true),
+            (sel!(moveToRightEndOfLineAndModifySelection:), LineEnd, true),
+            (
+                sel!(moveToBeginningOfDocumentAndModifySelection:),
+                DocStart,
+                true,
+            ),
+            (sel!(moveToEndOfDocumentAndModifySelection:), DocEnd, true),
+            (sel!(pageUpAndModifySelection:), LinesUp(page), true),
+            (sel!(pageDownAndModifySelection:), LinesDown(page), true),
+        ];
+        if let Some(&(_, motion, extend)) = motions.iter().find(|(s, _, _)| *s == selector) {
+            return self.change(false, |e| e.move_cursor(motion, extend));
+        }
+
+        let edit: fn(&mut Editor) = match selector {
+            s if s == sel!(deleteBackward:)
+                || s == sel!(deleteBackwardByDecomposingPreviousCharacter:) =>
+            {
+                Editor::delete_backward
+            }
+            s if s == sel!(deleteForward:) => Editor::delete_forward,
+            s if s == sel!(deleteWordBackward:) => Editor::delete_word_backward,
+            s if s == sel!(deleteToBeginningOfLine:) => Editor::delete_to_line_start,
+            s if s == sel!(insertNewline:) || s == sel!(insertLineBreak:) => |e| e.insert("\n"),
+            s if s == sel!(insertTab:) => |e| e.insert("\t"),
+            s if s == sel!(cancelOperation:) => {
+                return self.change(false, |e| e.set_cursor(e.head(), false));
+            }
+            _ => return, // 모르는 명령은 조용히 무시한다.
+        };
+        self.change(true, edit);
+    }
+
+    // ── 좌표 계산 ──────────────────────────────────────────
+
+    fn update_frame_size(&self) {
+        let iv = self.ivars();
+        let lines = iv.editor.borrow().buffer().line_count();
+        let size = NSSize::new(
+            iv.content_width.get(),
+            lines as f64 * iv.line_height + 2.0 * PAD_Y,
+        );
+        if size != self.frame().size {
+            self.setFrameSize(size);
+        }
+    }
+
+    /// 편집한 줄이 지금까지보다 넓으면 가로 스크롤 폭을 늘린다.
+    fn grow_width_for_caret_line(&self) {
+        let iv = self.ivars();
+        let columns = {
+            let editor = iv.editor.borrow();
+            let line = editor.buffer().line_of_offset(editor.head());
+            column_at(&editor.buffer().line(line), usize::MAX)
+        };
+        let width = (columns.min(MAX_DRAW_CHARS) as f64 * iv.char_width + 2.0 * PAD_X).ceil();
+        if width > iv.content_width.get() {
+            iv.content_width.set(width);
+        }
+    }
+
+    /// 커서가 있는 줄 번호와 그 줄 안의 바이트 위치.
+    fn head_position(&self) -> (usize, usize) {
+        let editor = self.ivars().editor.borrow();
+        let buffer = editor.buffer();
+        let line = buffer.line_of_offset(editor.head());
+        (line, editor.head() - buffer.line_start(line))
+    }
+
+    /// 화면용 줄과 CoreText 줄. 커서 줄이면 조합 중인 글자를 끼워 넣는다.
+    fn layout_line(&self, line: usize) -> (DisplayLine, CFRetained<CTLine>) {
+        let iv = self.ivars();
+        let text = iv.editor.borrow().buffer().line(line);
+        let marked = iv.marked.borrow();
+        let (head_line, head_byte) = self.head_position();
+        let insert = match &*marked {
+            Some(m) if head_line == line => Some((head_byte, m.text.as_str())),
+            _ => None,
+        };
+        let display = DisplayLine::new(&text, insert);
+        let ct_line = make_line(&display.text, &iv.attributes);
+        (display, ct_line)
+    }
+
+    /// 커서 자리의 사각형 (뷰 좌표).
+    fn caret_rect(&self) -> NSRect {
+        let iv = self.ivars();
+        let (line, byte) = self.head_position();
+        let (display, ct_line) = self.layout_line(line);
+        let marked_caret = iv.marked.borrow().as_ref().map_or(0, |m| m.caret);
+        let x = PAD_X + x_at(&ct_line, display.utf16_at(byte) + marked_caret);
+        let y = PAD_Y + line as f64 * iv.line_height;
+        NSRect::new(NSPoint::new(x, y), NSSize::new(CARET_WIDTH, iv.line_height))
+    }
+
+    /// 커서 줄 안에서의 선택 범위 (UTF-16 시작, 길이). 입력기 보고용.
+    fn line_local_selection(&self) -> (usize, usize) {
+        let editor = self.ivars().editor.borrow();
+        let buffer = editor.buffer();
+        let range = buffer.line_range(buffer.line_of_offset(editor.head()));
+        let text = buffer.slice(range.clone());
+        let sel = editor.selection();
+        let utf16 = |offset: usize| {
+            let byte = offset.clamp(range.start, range.end) - range.start;
+            text[..byte].encode_utf16().count()
+        };
+        let start = utf16(sel.start);
+        (start, utf16(sel.end) - start)
+    }
+
+    /// 마우스 위치의 문서 오프셋.
+    fn offset_at_event(&self, event: &NSEvent) -> usize {
+        let point = self.convertPoint_fromView(event.locationInWindow(), None);
+        let iv = self.ivars();
+        let count = iv.editor.borrow().buffer().line_count();
+        let line = (((point.y - PAD_Y) / iv.line_height).floor().max(0.0) as usize).min(count - 1);
+        let (display, ct_line) = self.layout_line(line);
+        // SAFETY: 유효한 줄.
+        let index = unsafe {
+            ct_line.string_index_for_position(CGPoint::new((point.x - PAD_X).max(0.0), 0.0))
+        };
+        let byte = display.byte_at_utf16(index.max(0) as usize);
+        iv.editor.borrow().buffer().line_start(line) + byte
+    }
+
+    // ── 그리기 ────────────────────────────────────────────
 
     fn draw(&self, dirty: NSRect) {
         let iv = self.ivars();
@@ -131,8 +480,6 @@ impl EditorView {
             return;
         };
         let cg = ns_ctx.CGContext();
-        // 글자 색은 속성의 "컨텍스트 색 사용"으로 여기서 정한 색을 따른다 (다크 모드 대응).
-        NSColor::textColor().set();
         // 뷰가 뒤집혀 있으므로 글자도 뒤집어서 똑바로 보이게 한다.
         CGContext::set_text_matrix(
             Some(&cg),
@@ -146,28 +493,98 @@ impl EditorView {
             },
         );
 
-        let buffer = iv.buffer.borrow();
         let lh = iv.line_height;
+        let (line_count, selection) = {
+            let editor = iv.editor.borrow();
+            (editor.buffer().line_count(), editor.selection())
+        };
+        let (head_line, _) = self.head_position();
         let first = ((dirty.origin.y - PAD_Y) / lh).floor().max(0.0) as usize;
         let end = ((dirty.origin.y + dirty.size.height - PAD_Y) / lh)
             .ceil()
             .max(0.0) as usize;
-        let end = end.min(buffer.line_count());
+        let end = end.min(line_count);
+        let is_key = self.window().is_some_and(|w| w.isKeyWindow());
+        let selection_color = if is_key {
+            NSColor::selectedTextBackgroundColor()
+        } else {
+            NSColor::unemphasizedSelectedTextBackgroundColor()
+        };
 
-        let mut text = String::new();
         for line in first..end {
-            text.clear();
-            expand_for_display(&buffer.line(line), &mut text);
-            if text.is_empty() {
-                continue;
+            let top = PAD_Y + line as f64 * lh;
+            let range = iv.editor.borrow().buffer().line_range(line);
+            let (display, ct_line) = self.layout_line(line);
+
+            // 선택 배경
+            if selection.start <= range.end && selection.end > range.start {
+                let a = selection.start.max(range.start) - range.start;
+                let b = selection.end.min(range.end) - range.start;
+                let x0 = x_at(&ct_line, display.utf16_at(a));
+                let mut x1 = x_at(&ct_line, display.utf16_at(b));
+                if selection.end > range.end {
+                    x1 += iv.char_width; // 줄바꿈까지 선택됨
+                }
+                selection_color.setFill();
+                NSRectFill(NSRect::new(
+                    NSPoint::new(PAD_X + x0, top),
+                    NSSize::new(x1 - x0, lh),
+                ));
             }
-            let ct_line = make_line(&text, &iv.attributes);
-            let baseline = PAD_Y + line as f64 * lh + iv.ascent;
-            CGContext::set_text_position(Some(&cg), PAD_X, baseline);
-            // SAFETY: 현재 그리기 중인 유효한 컨텍스트.
-            unsafe { ct_line.draw(&cg) };
+
+            // 글자 (색은 속성의 "컨텍스트 색 사용"으로 여기서 정한 색을 따른다)
+            if !display.text.is_empty() {
+                NSColor::textColor().set();
+                CGContext::set_text_position(Some(&cg), PAD_X, top + iv.ascent);
+                // SAFETY: 현재 그리기 중인 유효한 컨텍스트.
+                unsafe { ct_line.draw(&cg) };
+            }
+
+            if line == head_line {
+                self.draw_caret_decorations(&display, &ct_line, top);
+            }
         }
     }
+
+    /// 조합 중인 글자 밑줄과 커서.
+    fn draw_caret_decorations(&self, display: &DisplayLine, ct_line: &CTLine, top: f64) {
+        let iv = self.ivars();
+        let lh = iv.line_height;
+        let start = display.utf16_at(self.head_position().1);
+        let marked = iv.marked.borrow();
+        NSColor::textColor().setFill();
+        if let Some(m) = &*marked {
+            let x0 = x_at(ct_line, start);
+            let x1 = x_at(ct_line, start + m.text.encode_utf16().count());
+            NSRectFill(NSRect::new(
+                NSPoint::new(PAD_X + x0, top + lh - 2.0),
+                NSSize::new(x1 - x0, 1.0),
+            ));
+        }
+        let caret = start + marked.as_ref().map_or(0, |m| m.caret);
+        let x = PAD_X + x_at(ct_line, caret);
+        NSRectFill(NSRect::new(
+            NSPoint::new(x, top),
+            NSSize::new(CARET_WIDTH, lh),
+        ));
+    }
+}
+
+/// 입력기가 넘기는 NSString 또는 NSAttributedString에서 글자를 꺼낸다.
+fn string_of(object: &AnyObject) -> String {
+    if let Some(s) = object.downcast_ref::<NSString>() {
+        s.to_string()
+    } else if let Some(s) = object.downcast_ref::<NSAttributedString>() {
+        s.string().to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// CoreText 줄에서 UTF-16 위치의 x 좌표.
+fn x_at(line: &CTLine, utf16: usize) -> f64 {
+    // SAFETY: 유효한 줄. 보조 오프셋은 필요 없다.
+    unsafe { line.offset_for_string_index(utf16 as isize, std::ptr::null_mut()) }
 }
 
 /// 문자열 하나로 CoreText 줄을 만든다.
@@ -191,25 +608,4 @@ fn measure_width(text: &str, attributes: &CFDictionary<CFString, CFType>) -> f64
             std::ptr::null_mut(),
         )
     }
-}
-
-/// 화면용으로 줄을 다듬는다: 줄 끝 `\r` 제거, 탭을 공백으로 펼침, 너무 긴 줄 자르기.
-fn expand_for_display(line: &str, out: &mut String) {
-    let line = line.strip_suffix('\r').unwrap_or(line);
-    let mut column = 0;
-    for ch in line.chars().take(MAX_DRAW_CHARS) {
-        if ch == '\t' {
-            let spaces = TAB_WIDTH - column % TAB_WIDTH;
-            out.extend(std::iter::repeat_n(' ', spaces));
-            column += spaces;
-        } else {
-            out.push(ch);
-            column += display_columns(ch);
-        }
-    }
-}
-
-/// 고정폭 글꼴에서 글자가 차지하는 칸 수 (한글·한자·전각은 2칸으로 어림).
-fn display_columns(ch: char) -> usize {
-    if (ch as u32) < 0x1100 { 1 } else { 2 }
 }

@@ -188,6 +188,7 @@ fn new_main_window(mtm: MainThreadMarker) -> (Retained<NSWindow>, Retained<Edito
     let editor = EditorView::new(mtm);
     scroll.setDocumentView(Some(&editor));
     window.setContentView(Some(&scroll));
+    window.makeFirstResponder(Some(&editor));
     window.center();
     (window, editor)
 }
