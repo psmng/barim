@@ -1,6 +1,9 @@
 //! 텍스트 저장과 편집.
 
 mod buffer;
+mod editor;
+pub mod layout;
 mod line_index;
 
 pub use buffer::Buffer;
+pub use editor::{Editor, Motion};
