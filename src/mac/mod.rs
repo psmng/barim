@@ -1,6 +1,7 @@
 //! macOS 플랫폼 계층: objc2로 AppKit을 직접 호출한다.
 
 mod app;
+mod editor_view;
 mod menu;
 
 pub use app::run;

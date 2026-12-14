@@ -28,7 +28,11 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
         &bar,
         mtm,
         ns_string!("파일"),
-        &[Some(("닫기", sel!(performClose:), "w"))],
+        &[
+            Some(("열기…", sel!(openDocument:), "o")),
+            None,
+            Some(("닫기", sel!(performClose:), "w")),
+        ],
     );
 
     add_submenu(
