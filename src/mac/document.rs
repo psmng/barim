@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use barim::text::encoding::Encoding;
 use barim::text::file;
+use barim::text::highlight::Syntax;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -170,6 +171,7 @@ impl Document {
     /// 읽은 파일을 이 문서에 넣는다. `path`는 절대 경로.
     pub fn set_loaded(&self, loaded: file::Loaded, path: PathBuf) {
         self.editor().set_buffer(loaded.buffer);
+        self.editor().set_syntax(Syntax::for_path(&path));
         self.ivars().path.replace(Some(path));
         self.ivars().encoding.set(loaded.encoding);
         self.ivars().saved_encoding.set(loaded.encoding);
@@ -217,7 +219,11 @@ impl Document {
             "\r\n" => "CRLF",
             _ => "LF",
         };
-        let subtitle = format!("{} · {newline}", self.ivars().encoding.get().name());
+        let encoding = self.ivars().encoding.get().name();
+        let subtitle = match self.editor().syntax() {
+            Some(syntax) => format!("{} · {encoding} · {newline}", syntax.name),
+            None => format!("{encoding} · {newline}"),
+        };
         window.setSubtitle(&NSString::from_str(&subtitle));
     }
 
@@ -276,6 +282,8 @@ impl Document {
         editor.mark_saved();
         let path = std::fs::canonicalize(&path).unwrap_or(path);
         recent_menu::note(&path);
+        // 다른 이름으로 저장하면 확장자가 바뀌어 언어가 달라질 수 있다.
+        self.editor().set_syntax(Syntax::for_path(&path));
         self.ivars().path.replace(Some(path));
         self.ivars().saved_encoding.set(encoding);
         self.update_title();

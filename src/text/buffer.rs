@@ -39,6 +39,8 @@ pub struct Buffer {
     pieces: Vec<Piece>,
     len: usize,
     newlines: usize,
+    /// 마지막으로 물어본 뒤 고친 곳 중 가장 앞 위치 (구문 강조 기억을 버릴 곳).
+    changed_from: Option<usize>,
 }
 
 /// piece가 이보다 많아지면 `replace_many`가 문서를 한 덩어리로 다시 만든다.
@@ -98,6 +100,7 @@ impl Buffer {
             pieces,
             len,
             newlines,
+            changed_from: None,
         }
     }
 
@@ -250,6 +253,7 @@ impl Buffer {
         if text.is_empty() {
             return;
         }
+        self.note_change(offset);
         let bytes = text.as_bytes();
         let start = self.added.len();
         self.added.extend_from_slice(bytes);
@@ -283,6 +287,7 @@ impl Buffer {
         if range.is_empty() {
             return;
         }
+        self.note_change(range.start);
         let first = self.split_at(range.start);
         let last = self.split_at(range.end);
         let removed_newlines: usize = self.pieces[first..last].iter().map(|p| p.newlines).sum();
@@ -298,6 +303,9 @@ impl Buffer {
     ///
     /// 지운 글자들을 `edits` 순서대로 이어 붙여 돌려준다 (실행 취소 기록용).
     pub fn replace_many(&mut self, edits: &[(Range<usize>, &str)]) -> String {
+        if let Some((first, _)) = edits.first() {
+            self.note_change(first.start);
+        }
         let old = std::mem::take(&mut self.pieces);
         let mut out: Vec<Piece> = Vec::with_capacity(old.len() + 2 * edits.len() + 1);
         let mut at = Sweep::default();
@@ -348,7 +356,18 @@ impl Buffer {
         for chunk in self.chunks() {
             bytes.extend_from_slice(chunk);
         }
+        let changed_from = self.changed_from;
         *self = Buffer::from_bytes(bytes);
+        self.changed_from = changed_from;
+    }
+
+    fn note_change(&mut self, offset: usize) {
+        self.changed_from = Some(self.changed_from.map_or(offset, |c| c.min(offset)));
+    }
+
+    /// 마지막으로 물어본 뒤 고친 곳 중 가장 앞 위치. 묻고 나면 비운다.
+    pub fn take_changed_from(&mut self) -> Option<usize> {
+        self.changed_from.take()
     }
 
     /// `replace_many`의 한 걸음: 문서 위치 `target`까지 나아가며, `out`이 있으면

@@ -178,6 +178,11 @@ impl Editor {
         &self.buffer
     }
 
+    /// 마지막으로 물어본 뒤 문서를 고친 곳 중 가장 앞 위치 (구문 강조용).
+    pub fn take_changed_from(&mut self) -> Option<usize> {
+        self.buffer.take_changed_from()
+    }
+
     /// 이 문서의 줄바꿈 ("\n" 또는 "\r\n").
     pub fn newline(&self) -> &'static str {
         self.newline

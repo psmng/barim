@@ -11,6 +11,7 @@
 
 use std::cell::{Cell, RefCell};
 
+use barim::text::highlight::{Highlighter, Kind, Span, Syntax};
 use barim::text::layout::{DisplayLine, MAX_DRAW_CHARS, column_at};
 use barim::text::search::Searcher;
 use barim::text::{Buffer, Editor, Motion};
@@ -22,12 +23,12 @@ use objc2_app_kit::{
     NSPasteboardTypeString, NSRectFill, NSRulerView, NSTextInputClient, NSView,
 };
 use objc2_core_foundation::{
-    CFAttributedString, CFBoolean, CFDictionary, CFRetained, CFString, CFType, CGAffineTransform,
-    CGPoint,
+    CFAttributedString, CFBoolean, CFDictionary, CFMutableAttributedString, CFRange, CFRetained,
+    CFString, CFType, CGAffineTransform, CGPoint,
 };
-use objc2_core_graphics::CGContext;
+use objc2_core_graphics::{CGColor, CGContext};
 use objc2_core_text::{
-    CTFont, CTFontUIFontType, CTLine, kCTFontAttributeName,
+    CTFont, CTFontUIFontType, CTLine, kCTFontAttributeName, kCTForegroundColorAttributeName,
     kCTForegroundColorFromContextAttributeName,
 };
 use objc2_foundation::{
@@ -44,6 +45,8 @@ const PAD_Y: f64 = 4.0;
 const CARET_WIDTH: f64 = 2.0;
 /// 줄 번호 좌우 여백.
 const GUTTER_PAD: f64 = 8.0;
+/// 이보다 큰 파일은 구문 강조를 하지 않는다.
+const MAX_HIGHLIGHT_BYTES: usize = 16 << 20;
 
 /// 입력기가 조합 중인 글자 (예: 한글 "하"를 치는 중).
 struct Marked {
@@ -57,6 +60,10 @@ pub struct Ivars {
     marked: RefCell<Option<Marked>>,
     /// CoreText 속성: 고정폭 글꼴(사전이 소유) + 색은 현재 그래픽 컨텍스트에서.
     attributes: CFRetained<CFDictionary<CFString, CFType>>,
+    /// 칠한 줄을 만들 때 쓰는 글꼴 (색은 구간마다 따로 준다).
+    font: CFRetained<CTFont>,
+    /// 구문 강조. 언어를 모르거나 파일이 너무 크면 없다.
+    highlighter: RefCell<Option<Highlighter>>,
     line_height: f64,
     ascent: f64,
     char_width: f64,
@@ -316,6 +323,8 @@ impl EditorView {
             editor: RefCell::new(Editor::new(Buffer::new())),
             marked: RefCell::new(None),
             attributes,
+            font,
+            highlighter: RefCell::new(None),
             line_height,
             ascent,
             char_width,
@@ -335,6 +344,7 @@ impl EditorView {
         iv.content_width
             .set((longest as f64 * iv.char_width + 2.0 * PAD_X).ceil());
         iv.marked.replace(None);
+        iv.highlighter.replace(None);
         iv.editor.replace(Editor::new(buffer));
         self.update_frame_size();
         self.update_ruler_thickness();
@@ -342,6 +352,31 @@ impl EditorView {
         // 본문 왼쪽을 줄 번호 밑에 숨기므로, 여백을 반영하는 scrollRectToVisible을 쓴다.
         self.scrollRectToVisible(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0)));
         self.setNeedsDisplay(true);
+    }
+
+    /// 구문 강조 언어를 정한다 (None이면 끈다). 아주 큰 파일은 칠하지 않는다:
+    /// 끝으로 바로 가면 그 앞을 모두 훑어야 해서 잠깐 멈출 수 있기 때문이다.
+    pub fn set_syntax(&self, syntax: Option<&'static Syntax>) {
+        let too_big = self.ivars().editor.borrow().buffer().len() > MAX_HIGHLIGHT_BYTES;
+        let highlighter = syntax.filter(|_| !too_big).map(Highlighter::new);
+        let same = match (&*self.ivars().highlighter.borrow(), &highlighter) {
+            (Some(a), Some(b)) => std::ptr::eq(a.syntax(), b.syntax()),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.ivars().highlighter.replace(highlighter);
+            self.setNeedsDisplay(true);
+        }
+    }
+
+    /// 지금 칠하고 있는 언어.
+    pub fn syntax(&self) -> Option<&'static Syntax> {
+        self.ivars()
+            .highlighter
+            .borrow()
+            .as_ref()
+            .map(Highlighter::syntax)
     }
 
     // ── 줄 번호 ────────────────────────────────────────────
@@ -538,7 +573,19 @@ impl EditorView {
 
     /// 편집 상태를 바꾸고 화면을 갱신한다. `edited`면 문서 내용이 바뀐 것.
     fn change(&self, edited: bool, f: impl FnOnce(&mut Editor)) {
-        f(&mut self.ivars().editor.borrow_mut());
+        let changed_from = {
+            let mut editor = self.ivars().editor.borrow_mut();
+            f(&mut editor);
+            editor.take_changed_from().map(|offset| {
+                let buffer = editor.buffer();
+                buffer.line_of_offset(offset.min(buffer.len()))
+            })
+        };
+        if let Some(line) = changed_from
+            && let Some(h) = self.ivars().highlighter.borrow_mut().as_mut()
+        {
+            h.invalidate_from(line);
+        }
         if edited {
             self.grow_width_for_caret_line();
             self.update_frame_size();
@@ -835,6 +882,12 @@ impl EditorView {
             .max(0.0) as usize;
         let end = end.min(line_count);
         let is_key = self.window().is_some_and(|w| w.isKeyWindow());
+        // 보이는 줄의 강조 구간. 없으면 줄마다 빈 목록.
+        let spans: Vec<Vec<Span>> = match iv.highlighter.borrow_mut().as_mut() {
+            Some(h) => h.spans(iv.editor.borrow().buffer(), first..end),
+            None => Vec::new(),
+        };
+        let palette = (!spans.is_empty()).then(Palette::current);
         let selection_color = if is_key {
             NSColor::selectedTextBackgroundColor()
         } else {
@@ -862,12 +915,18 @@ impl EditorView {
                 ));
             }
 
-            // 글자 (색은 속성의 "컨텍스트 색 사용"으로 여기서 정한 색을 따른다)
+            // 글자. 칠할 구간이 없으면 속성의 "컨텍스트 색 사용"으로 여기서 정한 색을 따른다.
             if !display.text.is_empty() {
+                let colored = match (&palette, spans.get(line - first)) {
+                    (Some(p), Some(line_spans)) if !line_spans.is_empty() => {
+                        Some(make_colored_line(&display, line_spans, &iv.font, p))
+                    }
+                    _ => None,
+                };
                 NSColor::textColor().set();
                 CGContext::set_text_position(Some(&cg), PAD_X, top + iv.ascent);
                 // SAFETY: 현재 그리기 중인 유효한 컨텍스트.
-                unsafe { ct_line.draw(&cg) };
+                unsafe { colored.as_ref().unwrap_or(&ct_line).draw(&cg) };
             }
 
             if line == head_line {
@@ -955,6 +1014,79 @@ fn string_of(object: &AnyObject) -> String {
 fn x_at(line: &CTLine, utf16: usize) -> f64 {
     // SAFETY: 유효한 줄. 보조 오프셋은 필요 없다.
     unsafe { line.offset_for_string_index(utf16 as isize, std::ptr::null_mut()) }
+}
+
+/// 강조 색. 다크 모드에 맞춰 바뀌는 시스템 색을 그릴 때마다 CGColor로 바꾼다
+/// (그리기 중에는 뷰의 외관으로 풀린다).
+struct Palette {
+    text: Retained<CGColor>,
+    keyword: Retained<CGColor>,
+    string: Retained<CGColor>,
+    comment: Retained<CGColor>,
+    number: Retained<CGColor>,
+}
+
+impl Palette {
+    fn current() -> Self {
+        Self {
+            text: NSColor::textColor().CGColor(),
+            keyword: NSColor::systemPinkColor().CGColor(),
+            string: NSColor::systemRedColor().CGColor(),
+            comment: NSColor::systemGrayColor().CGColor(),
+            number: NSColor::systemBlueColor().CGColor(),
+        }
+    }
+
+    fn of(&self, kind: Kind) -> &CGColor {
+        match kind {
+            Kind::Keyword => &self.keyword,
+            Kind::String => &self.string,
+            Kind::Comment => &self.comment,
+            Kind::Number => &self.number,
+        }
+    }
+}
+
+/// 구간마다 색을 입힌 CoreText 줄. `spans`는 원래 줄의 바이트 구간.
+fn make_colored_line(
+    display: &DisplayLine,
+    spans: &[Span],
+    font: &CTFont,
+    palette: &Palette,
+) -> CFRetained<CTLine> {
+    // SAFETY: CoreText가 정의한 상수 키를 읽기만 한다.
+    let (font_key, color_key) = unsafe { (kCTFontAttributeName, kCTForegroundColorAttributeName) };
+    let base = CFDictionary::<CFString, CFType>::from_slices(
+        &[font_key, color_key],
+        &[font.as_ref(), palette.text.as_ref()],
+    );
+    let s = CFString::from_str(&display.text);
+    let total = display.text.encode_utf16().count();
+    // SAFETY: 유효한 문자열과 속성 사전. 구간은 문자열 길이 안으로 자른다.
+    unsafe {
+        let plain = CFAttributedString::new(None, Some(&s), Some(base.as_opaque()))
+            .expect("CFAttributedString 생성 실패");
+        let colored = CFMutableAttributedString::new_copy(None, 0, Some(&plain))
+            .expect("CFMutableAttributedString 생성 실패");
+        for span in spans {
+            let a = display.utf16_at(span.range.start).min(total);
+            let b = display.utf16_at(span.range.end).min(total);
+            if a < b {
+                let range = CFRange {
+                    location: a as isize,
+                    length: (b - a) as isize,
+                };
+                let color: &CFType = palette.of(span.kind).as_ref();
+                CFMutableAttributedString::set_attribute(
+                    Some(&colored),
+                    range,
+                    Some(color_key),
+                    Some(color),
+                );
+            }
+        }
+        CTLine::with_attributed_string(&colored)
+    }
 }
 
 /// 문자열 하나로 CoreText 줄을 만든다.
