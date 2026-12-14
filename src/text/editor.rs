@@ -40,6 +40,26 @@ pub struct Editor {
     newline: &'static str,
 }
 
+/// `\r\n`, `\r`, `\n`을 모두 `newline`으로 바꾼다.
+fn normalize_newlines(text: &str, newline: &str) -> String {
+    if !text.contains('\r') && newline == "\n" {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                out.push_str(newline);
+            }
+            '\n' => out.push_str(newline),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// 단어 이동용 글자 종류.
 #[derive(PartialEq, Eq)]
 enum CharClass {
@@ -371,6 +391,22 @@ impl Editor {
             Kind::Typing
         };
         self.replace(start..end, text, kind, (self.anchor, self.head));
+    }
+
+    /// 선택된 글자 (복사용).
+    pub fn selected_text(&self) -> String {
+        self.buffer.slice(self.selection())
+    }
+
+    /// 붙여넣기. 줄바꿈은 이 문서 방식으로 맞추고, 한 단계로 기록한다.
+    pub fn paste(&mut self, text: &str) {
+        let text = normalize_newlines(text, self.newline);
+        self.replace(
+            self.selection(),
+            &text,
+            Kind::Other,
+            (self.anchor, self.head),
+        );
     }
 
     /// 이 문서의 줄바꿈 방식("\n" 또는 "\r\n")으로 줄을 바꾼다.
@@ -735,6 +771,22 @@ mod tests {
         assert_eq!(e.head(), 6);
         e.undo();
         assert_eq!(e.buffer().text(), "앞뒤");
+    }
+
+    #[test]
+    fn paste_matches_document_newlines_and_is_one_step() {
+        let mut e = editor("a\r\nb");
+        e.set_cursor(1, false);
+        e.paste("x\ny\r\nz\r");
+        assert_eq!(e.buffer().text(), "ax\r\ny\r\nz\r\n\r\nb");
+        e.undo();
+        assert_eq!(e.buffer().text(), "a\r\nb");
+
+        let mut e = editor("ab");
+        e.select(0, 1);
+        assert_eq!(e.selected_text(), "a");
+        e.paste("1\r\n2");
+        assert_eq!(e.buffer().text(), "1\n2b");
     }
 
     #[test]

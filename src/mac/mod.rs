@@ -2,6 +2,7 @@
 
 mod app;
 mod editor_view;
+mod line_numbers;
 mod menu;
 
 pub use app::run;
