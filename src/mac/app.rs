@@ -22,6 +22,7 @@ use objc2_foundation::{
 };
 
 use super::editor_view::EditorView;
+use super::find_panel::FindPanel;
 use super::line_numbers::LineNumberRuler;
 use super::menu;
 
@@ -35,6 +36,8 @@ struct Ivars {
     /// 메인 창과 그 안의 텍스트 뷰. 델리게이트가 소유해서 살아 있게 한다.
     window: OnceCell<Retained<NSWindow>>,
     editor: OnceCell<Retained<EditorView>>,
+    /// 찾기 창. 시작을 가볍게 하려고 처음 찾을 때 만든다.
+    find: OnceCell<Retained<FindPanel>>,
     /// 지금 문서의 파일 경로. 새 문서면 없음.
     path: RefCell<Option<PathBuf>>,
     /// 열 때 UTF-8이 아니어서 글자를 바꿔 읽었는지.
@@ -142,6 +145,30 @@ define_class!(
         fn save_document_as(&self, _sender: Option<&AnyObject>) {
             self.save(true);
         }
+
+        /// 편집 > 찾기… (⌘F)
+        #[unsafe(method(showFindPanel:))]
+        fn show_find_panel(&self, _sender: Option<&AnyObject>) {
+            self.find_panel().show();
+        }
+
+        /// 편집 > 다음 찾기 (⌘G)
+        #[unsafe(method(findNext:))]
+        fn find_next(&self, _sender: Option<&AnyObject>) {
+            self.find_panel().find(false);
+        }
+
+        /// 편집 > 이전 찾기 (⇧⌘G)
+        #[unsafe(method(findPrevious:))]
+        fn find_previous(&self, _sender: Option<&AnyObject>) {
+            self.find_panel().find(true);
+        }
+
+        /// 편집 > 선택한 내용으로 찾기 (⌘E)
+        #[unsafe(method(useSelectionForFind:))]
+        fn use_selection_for_find(&self, _sender: Option<&AnyObject>) {
+            self.find_panel().use_selection();
+        }
     }
 );
 
@@ -154,6 +181,14 @@ impl AppDelegate {
 
     fn window(&self) -> &NSWindow {
         self.ivars().window.get().expect("창은 시작할 때 만든다")
+    }
+
+    fn find_panel(&self) -> &FindPanel {
+        let iv = self.ivars();
+        iv.find.get_or_init(|| {
+            let editor = iv.editor.get().expect("텍스트 뷰는 시작할 때 만든다");
+            FindPanel::new(self.mtm(), editor)
+        })
     }
 
     fn editor(&self) -> &EditorView {

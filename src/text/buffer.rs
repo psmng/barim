@@ -13,7 +13,7 @@
 
 use std::ops::Range;
 
-use super::line_index::LineIndex;
+use super::line_index::{LineIndex, count_newlines};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Source {
@@ -39,6 +39,30 @@ pub struct Buffer {
     pieces: Vec<Piece>,
     len: usize,
     newlines: usize,
+}
+
+/// piece가 이보다 많아지면 `replace_many`가 문서를 한 덩어리로 다시 만든다.
+const COMPACT_PIECES: usize = 8192;
+
+/// `replace_many`가 훑는 위치: `old[piece]`의 `inner` 바이트째 = 문서의 `pos`.
+#[derive(Default)]
+struct Sweep {
+    piece: usize,
+    inner: usize,
+    pos: usize,
+}
+
+/// piece를 덧붙인다. 같은 버퍼에서 바로 이어지면 앞 piece를 늘린다.
+fn push_piece(out: &mut Vec<Piece>, piece: Piece) {
+    if let Some(last) = out.last_mut()
+        && last.source == piece.source
+        && last.start + last.len == piece.start
+    {
+        last.len += piece.len;
+        last.newlines += piece.newlines;
+        return;
+    }
+    out.push(piece);
 }
 
 /// UTF-8 이어지는 바이트(10xxxxxx)인지.
@@ -92,6 +116,22 @@ impl Buffer {
         self.original_lines.longest_line(self.original.len())
     }
 
+    /// 지금 문서에서 가장 긴 줄의 바이트 수. 문서 전체를 훑으므로 모두 바꾸기처럼
+    /// 드문 일 뒤에만 쓴다.
+    pub fn longest_line(&self) -> usize {
+        let (mut longest, mut current) = (0, 0);
+        for chunk in self.chunks() {
+            let mut rest = chunk;
+            while let Some(i) = rest.iter().position(|&b| b == b'\n') {
+                longest = longest.max(current + i);
+                current = 0;
+                rest = &rest[i + 1..];
+            }
+            current += rest.len();
+        }
+        longest.max(current)
+    }
+
     /// 줄 수. 빈 문서도 1줄이고, 마지막 `\n` 뒤에도 빈 줄이 하나 있다.
     pub fn line_count(&self) -> usize {
         self.newlines + 1
@@ -117,6 +157,21 @@ impl Buffer {
     /// 문서 순서대로 바이트 조각을 돌려준다. 그리기·저장은 이걸로 복사 없이 한다.
     pub fn chunks(&self) -> impl Iterator<Item = &[u8]> {
         self.pieces.iter().map(|p| self.piece_bytes(p))
+    }
+
+    /// `range`에 걸친 바이트 조각을 (문서 위치, 조각) 쌍으로 차례로 돌려준다. 복사 없음.
+    pub fn chunks_in(&self, range: Range<usize>) -> impl Iterator<Item = (usize, &[u8])> {
+        let mut pos = 0;
+        self.chunks().filter_map(move |c| {
+            let (cs, ce) = (pos, pos + c.len());
+            pos = ce;
+            if ce <= range.start || cs >= range.end {
+                return None;
+            }
+            let a = range.start.max(cs);
+            let b = range.end.min(ce);
+            Some((a, &c[a - cs..b - cs]))
+        })
     }
 
     /// 문서 전체를 String으로. 테스트와 작은 문서용.
@@ -234,6 +289,118 @@ impl Buffer {
         self.pieces.drain(first..last);
         self.len -= range.len();
         self.newlines -= removed_newlines;
+    }
+
+    /// 여러 구간을 한 번에 바꾼다. `edits`는 지금 문서 기준 (구간, 넣을 글자)이고
+    /// 앞에서 뒤 순서로 겹치지 않아야 한다. piece 목록을 한 번 훑어 새로 만들므로
+    /// 바꿀 곳이 많아도 (piece 수 + 바꿀 곳 수)에 비례한다. 하나씩 `delete`/`insert`
+    /// 하면 매번 piece 목록 뒤쪽을 옮겨서 바꿀 곳 수의 제곱이 된다.
+    ///
+    /// 지운 글자들을 `edits` 순서대로 이어 붙여 돌려준다 (실행 취소 기록용).
+    pub fn replace_many(&mut self, edits: &[(Range<usize>, &str)]) -> String {
+        let old = std::mem::take(&mut self.pieces);
+        let mut out: Vec<Piece> = Vec::with_capacity(old.len() + 2 * edits.len() + 1);
+        let mut at = Sweep::default();
+        let mut prev_end = 0;
+        let mut removed = Vec::new();
+
+        for (range, text) in edits {
+            assert!(
+                prev_end <= range.start && range.start <= range.end && range.end <= self.len,
+                "잘못된 범위 {range:?}"
+            );
+            prev_end = range.end;
+            self.sweep(&old, &mut at, range.start, Some(&mut out), None);
+            self.sweep(&old, &mut at, range.end, None, Some(&mut removed));
+            if !text.is_empty() {
+                let bytes = text.as_bytes();
+                let start = self.added.len();
+                self.added.extend_from_slice(bytes);
+                let newlines = self.added_lines.extend(start, bytes);
+                push_piece(
+                    &mut out,
+                    Piece {
+                        source: Source::Added,
+                        start,
+                        len: bytes.len(),
+                        newlines,
+                    },
+                );
+            }
+        }
+        self.sweep(&old, &mut at, self.len, Some(&mut out), None);
+
+        self.len = out.iter().map(|p| p.len).sum();
+        self.newlines = out.iter().map(|p| p.newlines).sum();
+        self.pieces = out;
+        if self.pieces.len() > COMPACT_PIECES {
+            self.compact();
+        }
+        // 모든 구간 끝이 글자 경계임을 확인했으니 그대로 UTF-8이다.
+        String::from_utf8(removed).expect("글자 경계로 자른 UTF-8")
+    }
+
+    /// piece가 너무 많아지면 (모두 바꾸기 뒤 등) 문서를 한 덩어리로 새로 만든다.
+    /// 줄 찾기가 piece 수에 비례하므로, 그대로 두면 화면 그리기가 느려진다.
+    /// 실행 취소 기록은 piece가 아니라 글자로 남아 있어서 영향이 없다.
+    fn compact(&mut self) {
+        let mut bytes = Vec::with_capacity(self.len);
+        for chunk in self.chunks() {
+            bytes.extend_from_slice(chunk);
+        }
+        *self = Buffer::from_bytes(bytes);
+    }
+
+    /// `replace_many`의 한 걸음: 문서 위치 `target`까지 나아가며, `out`이 있으면
+    /// 지나간 구간을 거기 옮겨 담고, `removed`가 있으면 그 바이트를 모은다.
+    /// 도착한 곳이 글자 경계인지도 본다.
+    fn sweep(
+        &self,
+        old: &[Piece],
+        at: &mut Sweep,
+        target: usize,
+        mut out: Option<&mut Vec<Piece>>,
+        mut removed: Option<&mut Vec<u8>>,
+    ) {
+        while at.pos < target {
+            let p = old[at.piece];
+            let take = (p.len - at.inner).min(target - at.pos);
+            if let Some(out) = out.as_deref_mut() {
+                let newlines = if at.inner == 0 && take == p.len {
+                    p.newlines
+                } else if take <= 4096 {
+                    // 짧은 조각은 직접 센다. 색인(rank)은 최대 64줄을 훑으므로 더 비싸다.
+                    count_newlines(&self.piece_bytes(&p)[at.inner..at.inner + take])
+                } else {
+                    self.newlines_in_prefix(&p, at.inner + take)
+                        - self.newlines_in_prefix(&p, at.inner)
+                };
+                push_piece(
+                    out,
+                    Piece {
+                        start: p.start + at.inner,
+                        len: take,
+                        newlines,
+                        ..p
+                    },
+                );
+            }
+            if let Some(removed) = removed.as_deref_mut() {
+                removed.extend_from_slice(&self.piece_bytes(&p)[at.inner..at.inner + take]);
+            }
+            at.inner += take;
+            at.pos += take;
+            if at.inner == p.len {
+                at.piece += 1;
+                at.inner = 0;
+            }
+        }
+        if let Some(p) = old.get(at.piece) {
+            assert!(
+                !is_continuation(self.piece_bytes(p)[at.inner]),
+                "오프셋 {target}이 글자 경계가 아님"
+            );
+        }
     }
 
     /// `line`번째 줄(0부터)이 시작하는 바이트 오프셋.
@@ -458,5 +625,57 @@ mod tests {
             }
             assert_matches(&buf, &model);
         }
+    }
+    #[test]
+    fn longest_line_sees_edits() {
+        let mut b = Buffer::from_bytes(b"ab\ncdef\ng".to_vec());
+        assert_eq!(b.longest_line(), 4);
+        b.insert(1, "xxxxx");
+        assert_eq!(b.longest_line(), 7);
+        b.insert(b.len(), "\n");
+        assert_eq!(b.longest_line(), 7);
+    }
+    #[test]
+    fn replace_many_matches_one_by_one() {
+        let mut rng = Rng(7);
+        for _ in 0..200 {
+            let mut b = Buffer::from_bytes("가나다 abc\nxyz 라\n".repeat(3).into_bytes());
+            b.insert(3, "끼움\n");
+            b.delete(13..16);
+            let mut model = b.text();
+            // 겹치지 않는 구간 몇 개: 경계를 짝수 개 골라 정렬해 둘씩 묶는다.
+            let mut bounds: Vec<usize> = (0..2 + 2 * rng.below(4))
+                .map(|_| random_boundary(&mut rng, &model))
+                .collect();
+            bounds.sort();
+            let edits: Vec<(Range<usize>, &str)> = bounds
+                .chunks(2)
+                .map(|w| (w[0]..w[1], ["", "Z", "한\n", "\n\n"][rng.below(4)]))
+                .collect();
+            let expected_removed: String = edits.iter().map(|(r, _)| &model[r.clone()]).collect();
+            for (r, t) in edits.iter().rev() {
+                model.replace_range(r.clone(), t);
+            }
+            assert_eq!(b.replace_many(&edits), expected_removed);
+            assert_matches(&b, &model);
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn replace_many_inside_char_panics() {
+        let mut b = Buffer::from_bytes("가나".as_bytes().to_vec());
+        b.replace_many(&[(1..3, "x")]);
+    }
+    #[test]
+    fn replace_many_compacts_when_pieces_pile_up() {
+        let text = "a-b\n".repeat(COMPACT_PIECES);
+        let mut b = Buffer::from_bytes(text.clone().into_bytes());
+        let edits: Vec<(Range<usize>, &str)> = (0..COMPACT_PIECES)
+            .map(|i| (i * 4 + 1..i * 4 + 2, "+"))
+            .collect();
+        b.replace_many(&edits);
+        assert_eq!(b.pieces.len(), 1);
+        assert_matches(&b, &text.replace('-', "+"));
     }
 }
