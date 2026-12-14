@@ -1030,7 +1030,7 @@ impl Palette {
     fn current() -> Self {
         Self {
             text: NSColor::textColor().CGColor(),
-            keyword: NSColor::systemPinkColor().CGColor(),
+            keyword: NSColor::systemPurpleColor().CGColor(),
             string: NSColor::systemRedColor().CGColor(),
             comment: NSColor::systemGrayColor().CGColor(),
             number: NSColor::systemBlueColor().CGColor(),

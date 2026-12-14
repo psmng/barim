@@ -58,6 +58,8 @@ pub struct Syntax {
     keywords: &'static [&'static str],
     /// 키워드 대소문자 무시 (SQL).
     ignore_case: bool,
+    /// 줄 주석이 줄 처음이나 공백 뒤에서만 시작한다 (셸의 `$#`, `${a#b}`, YAML의 `a#b`).
+    comment_after_space: bool,
 }
 
 /// 이보다 긴 줄은 칠하지 않는다 (한 줄짜리 수 MB 파일에서 멈추지 않게).
@@ -132,7 +134,11 @@ impl Syntax {
             }
             let rest = &line[i..];
 
-            if self.line_comments.iter().any(|c| rest.starts_with(c)) {
+            let comment_ok = !self.comment_after_space
+                || i == 0
+                || bytes[i - 1] == b' '
+                || bytes[i - 1] == b'\t';
+            if comment_ok && self.line_comments.iter().any(|c| rest.starts_with(c)) {
                 push(&mut spans, i..line.len(), Kind::Comment);
                 return (spans, State::Normal);
             }
@@ -155,7 +161,7 @@ impl Syntax {
             {
                 let body = i + rule.open.len();
                 let (end, closed) = scan_string(line, body, rule);
-                if rule.short && (!closed || end - i > 12) {
+                if rule.short && !is_char_literal(&line[body..], rule.close) {
                     // 'a 같은 수명 표시: 글자 하나만 넘긴다.
                     i += rule.open.len();
                     continue;
@@ -229,6 +235,21 @@ fn scan_string(line: &str, from: usize, rule: &StrRule) -> (usize, bool) {
         }
     }
     (line.len(), false)
+}
+
+/// 글자 하나짜리 리터럴인지: 'a', '한', '\n', '\u{1F600}', '\''.
+fn is_char_literal(body: &str, close: &str) -> bool {
+    let mut chars = body.chars();
+    match chars.next() {
+        Some('\\') => {
+            // 이스케이프: 닫는 따옴표가 가까이 있어야 한다.
+            let rest = &body[1..];
+            let skip = rest.chars().next().map_or(0, char::len_utf8);
+            rest[skip..].find(close).is_some_and(|at| at <= 10)
+        }
+        Some(c) => body[c.len_utf8()..].starts_with(close),
+        None => false,
+    }
 }
 
 fn word_len(s: &str, part: impl Fn(char) -> bool) -> usize {
@@ -325,7 +346,16 @@ static SYNTAXES: &[Syntax] = &[
         line_comments: &["//"],
         block_comment: Some(("/*", "*/")),
         nested_comments: true,
-        strings: &[s("\"", "\"", true, true), CHAR],
+        strings: &[
+            // 원시 문자열 (r"C:\", r#"say "hi""#): 이스케이프가 없다.
+            s("r##\"", "\"##", false, true),
+            s("r#\"", "\"#", false, true),
+            s("br#\"", "\"#", false, true),
+            s("br\"", "\"", false, true),
+            s("r\"", "\"", false, true),
+            s("\"", "\"", true, true),
+            CHAR,
+        ],
         keywords: &[
             "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
             "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod",
@@ -333,6 +363,7 @@ static SYNTAXES: &[Syntax] = &[
             "trait", "true", "type", "unsafe", "use", "where", "while",
         ],
         ignore_case: false,
+        comment_after_space: false,
     },
     Syntax {
         name: "C/C++",
@@ -403,6 +434,7 @@ static SYNTAXES: &[Syntax] = &[
             "while",
         ],
         ignore_case: false,
+        comment_after_space: false,
     },
     Syntax {
         name: "JavaScript/TypeScript",
@@ -470,6 +502,7 @@ static SYNTAXES: &[Syntax] = &[
             "yield",
         ],
         ignore_case: false,
+        comment_after_space: false,
     },
     Syntax {
         name: "Python",
@@ -490,6 +523,7 @@ static SYNTAXES: &[Syntax] = &[
             "pass", "raise", "return", "self", "try", "while", "with", "yield",
         ],
         ignore_case: false,
+        comment_after_space: false,
     },
     Syntax {
         name: "Go",
@@ -534,6 +568,7 @@ static SYNTAXES: &[Syntax] = &[
             "var",
         ],
         ignore_case: false,
+        comment_after_space: false,
     },
     Syntax {
         name: "Java",
@@ -601,6 +636,7 @@ static SYNTAXES: &[Syntax] = &[
             "while",
         ],
         ignore_case: false,
+        comment_after_space: false,
     },
     Syntax {
         name: "셸",
@@ -615,6 +651,7 @@ static SYNTAXES: &[Syntax] = &[
             "until", "while",
         ],
         ignore_case: false,
+        comment_after_space: true,
     },
     Syntax {
         name: "JSON",
@@ -625,6 +662,7 @@ static SYNTAXES: &[Syntax] = &[
         strings: &[s("\"", "\"", true, false)],
         keywords: &["false", "null", "true"],
         ignore_case: false,
+        comment_after_space: false,
     },
     Syntax {
         name: "TOML/INI",
@@ -640,6 +678,7 @@ static SYNTAXES: &[Syntax] = &[
         ],
         keywords: &["false", "true"],
         ignore_case: false,
+        comment_after_space: false,
     },
     Syntax {
         name: "YAML",
@@ -650,6 +689,7 @@ static SYNTAXES: &[Syntax] = &[
         strings: &[s("\"", "\"", true, false), s("'", "'", false, false)],
         keywords: &["false", "no", "null", "off", "on", "true", "yes"],
         ignore_case: false,
+        comment_after_space: true,
     },
     Syntax {
         name: "SQL",
@@ -711,6 +751,7 @@ static SYNTAXES: &[Syntax] = &[
             "where",
         ],
         ignore_case: true,
+        comment_after_space: false,
     },
 ];
 
@@ -783,6 +824,32 @@ mod tests {
         // C는 중첩하지 않는다.
         let (_, state) = kinds(syntax("c"), "/* a /* b */ int", State::Normal);
         assert_eq!(state, State::Normal);
+    }
+
+    #[test]
+    fn rust_raw_strings_and_lifetimes() {
+        let rs = syntax("rs");
+        use Kind::*;
+        let line = r##"a(r"C:\", r#"say "hi" now"#, b'x') fn"##;
+        let (k, state) = kinds(rs, line, State::Normal);
+        let expected = [
+            (r#"r"C:\""#, String),
+            (r###"r#"say "hi" now"#"###, String),
+            ("'x'", String),
+            ("fn", Keyword),
+        ];
+        assert_eq!(k, expected);
+        assert_eq!(state, State::Normal);
+        let line = r"fn f<'a, 'b>(x: &'a str) -> char { '\'' }";
+        let (k, _) = kinds(rs, line, State::Normal);
+        assert_eq!(k, [("fn", Keyword), (r"'\''", String)]);
+    }
+
+    #[test]
+    fn shell_hash_inside_words_is_not_a_comment() {
+        let sh = syntax("sh");
+        let (k, _) = kinds(sh, "echo $# ${name#x} # 진짜 주석", State::Normal);
+        assert_eq!(k, [("echo", Kind::Keyword), ("# 진짜 주석", Kind::Comment)]);
     }
 
     #[test]
