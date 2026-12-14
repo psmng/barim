@@ -8,9 +8,12 @@
 //! - 모든 위치는 UTF-8 바이트 오프셋이며, 글자 경계여야 한다.
 //! - 줄은 `\n`으로 나눈다. `\r\n`의 `\r`은 그리기 단계에서 처리한다.
 //! - 각 piece는 안에 든 `\n` 개수를 기억해서 줄 번호 → 오프셋 변환이
-//!   piece 개수만큼만 걸린다.
+//!   piece 개수만큼만 걸린다. piece 안에서는 버퍼별 줄바꿈 색인
+//!   ([`LineIndex`])으로 찾아서 거대한 piece도 처음부터 훑지 않는다.
 
 use std::ops::Range;
+
+use super::line_index::LineIndex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Source {
@@ -31,13 +34,11 @@ struct Piece {
 pub struct Buffer {
     original: Vec<u8>,
     added: Vec<u8>,
+    original_lines: LineIndex,
+    added_lines: LineIndex,
     pieces: Vec<Piece>,
     len: usize,
     newlines: usize,
-}
-
-fn count_newlines(bytes: &[u8]) -> usize {
-    bytes.iter().filter(|&&b| b == b'\n').count()
 }
 
 /// UTF-8 이어지는 바이트(10xxxxxx)인지.
@@ -53,7 +54,8 @@ impl Buffer {
     /// 파일 내용으로 버퍼를 만든다. 내용은 복사하지 않고 소유권만 넘겨받는다.
     pub fn from_bytes(original: Vec<u8>) -> Self {
         let len = original.len();
-        let newlines = count_newlines(&original);
+        let original_lines = LineIndex::new(&original);
+        let newlines = original_lines.rank(&original, len);
         let pieces = if len == 0 {
             Vec::new()
         } else {
@@ -67,6 +69,8 @@ impl Buffer {
         Self {
             original,
             added: Vec::new(),
+            original_lines,
+            added_lines: LineIndex::default(),
             pieces,
             len,
             newlines,
@@ -82,17 +86,32 @@ impl Buffer {
         self.len == 0
     }
 
+    /// 원본 파일에서 가장 긴 줄의 바이트 길이. 파일을 열 때 줄 색인과 함께
+    /// 구해 두므로 공짜다. 편집으로 늘어난 줄은 반영하지 않는 어림값.
+    pub fn longest_original_line(&self) -> usize {
+        self.original_lines.longest_line(self.original.len())
+    }
+
     /// 줄 수. 빈 문서도 1줄이고, 마지막 `\n` 뒤에도 빈 줄이 하나 있다.
     pub fn line_count(&self) -> usize {
         self.newlines + 1
     }
 
+    fn source(&self, source: Source) -> (&[u8], &LineIndex) {
+        match source {
+            Source::Original => (&self.original, &self.original_lines),
+            Source::Added => (&self.added, &self.added_lines),
+        }
+    }
+
     fn piece_bytes(&self, p: &Piece) -> &[u8] {
-        let buf = match p.source {
-            Source::Original => &self.original,
-            Source::Added => &self.added,
-        };
-        &buf[p.start..p.start + p.len]
+        &self.source(p.source).0[p.start..p.start + p.len]
+    }
+
+    /// piece 시작부터 `inner` 바이트 안의 줄바꿈 개수.
+    fn newlines_in_prefix(&self, p: &Piece, inner: usize) -> usize {
+        let (buf, index) = self.source(p.source);
+        index.rank(buf, p.start + inner) - index.rank(buf, p.start)
     }
 
     /// 문서 순서대로 바이트 조각을 돌려준다. 그리기·저장은 이걸로 복사 없이 한다.
@@ -154,7 +173,7 @@ impl Buffer {
             return i;
         }
         let p = self.pieces[i];
-        let left_newlines = count_newlines(&self.piece_bytes(&p)[..inner]);
+        let left_newlines = self.newlines_in_prefix(&p, inner);
         let left = Piece {
             len: inner,
             newlines: left_newlines,
@@ -177,9 +196,9 @@ impl Buffer {
             return;
         }
         let bytes = text.as_bytes();
-        let newlines = count_newlines(bytes);
         let start = self.added.len();
         self.added.extend_from_slice(bytes);
+        let newlines = self.added_lines.extend(start, bytes);
         self.len += bytes.len();
         self.newlines += newlines;
 
@@ -236,16 +255,10 @@ impl Buffer {
                 pos += p.len;
                 continue;
             }
-            let bytes = self.piece_bytes(p);
-            for (k, &b) in bytes.iter().enumerate() {
-                if b == b'\n' {
-                    remaining -= 1;
-                    if remaining == 0 {
-                        return pos + k + 1;
-                    }
-                }
-            }
-            unreachable!("piece의 줄바꿈 개수가 실제와 다름");
+            // 이 piece 안의 (remaining)번째 줄바꿈을 색인으로 바로 찾는다.
+            let (buf, index) = self.source(p.source);
+            let nl = index.nth(buf, index.rank(buf, p.start) + remaining - 1);
+            return pos + (nl - p.start) + 1;
         }
         unreachable!("전체 줄바꿈 개수가 실제와 다름");
     }
@@ -298,7 +311,7 @@ impl Buffer {
                 pos += p.len;
                 continue;
             }
-            line += count_newlines(&self.piece_bytes(p)[..offset - pos]);
+            line += self.newlines_in_prefix(p, offset - pos);
             break;
         }
         line
@@ -421,7 +434,9 @@ mod tests {
         const SAMPLES: [&str; 6] = ["a", "가", "\n", "xy\nz", "한글\n", "🙂"];
         for seed in 1..=20u64 {
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            let initial = "원본 첫 줄\nsecond line\n\n셋째 🙂 줄";
+            // 줄 색인의 간격(64줄)보다 훨씬 많은 줄로 시작한다.
+            let initial = "원본 첫 줄\nsecond line\n\n셋째 🙂 줄\n".repeat(50);
+            let initial = initial.as_str();
             let mut model = initial.to_string();
             let mut buf = Buffer::from_bytes(initial.as_bytes().to_vec());
             for step in 0..300 {

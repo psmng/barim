@@ -9,11 +9,24 @@ publish = false
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
-    "std", "NSString", "NSGeometry", "NSThread", "NSObject", "NSNotification",
+    "std", "NSString", "NSGeometry", "NSThread", "NSObject", "NSNotification", "NSArray",
+    "NSURL",
 ] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
-    "std", "objc2-core-foundation", "NSApplication", "NSResponder", "NSWindow", "NSView",
+    "std", "objc2-core-foundation", "objc2-core-graphics", "NSApplication", "NSResponder", "NSWindow", "NSView",
     "NSMenu", "NSMenuItem", "NSRunningApplication", "NSGraphics",
+    "NSScrollView", "NSColor", "NSGraphicsContext", "NSOpenPanel", "NSSavePanel", "NSPanel",
+    "NSAlert", "NSClipView", "NSControl",
+] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "std", "CFString", "CFDictionary", "CFAttributedString", "CFNumber", "CFCGTypes",
+] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "std", "CGContext",
+] }
+objc2-core-text = { version = "0.3.2", default-features = false, features = [
+    "std", "objc2-core-graphics", "CTFont", "CTLine",
+    "CTStringAttributes",
 ] }
 
 # 릴리스 빌드는 바이너리 크기와 시작 속도를 최우선으로 한다.
