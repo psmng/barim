@@ -14,7 +14,7 @@ use std::cell::{Cell, RefCell};
 use barim::text::highlight::{Highlighter, Kind, Span, Syntax};
 use barim::text::layout::{DisplayLine, MAX_DRAW_CHARS, column_at};
 use barim::text::search::Searcher;
-use barim::text::{Buffer, Editor, Motion};
+use barim::text::{Buffer, Editor, Motion, Selection};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -69,6 +69,8 @@ pub struct Ivars {
     char_width: f64,
     /// 지금까지 본 가장 넓은 줄 (가로 스크롤 폭).
     content_width: Cell<f64>,
+    /// ⌥-드래그 박스 선택을 시작한 (줄, 칸). 박스 선택 중이 아니면 없다.
+    box_anchor: Cell<Option<(usize, usize)>>,
 }
 
 define_class!(
@@ -118,9 +120,21 @@ define_class!(
             if let Some(window) = self.window() {
                 window.makeFirstResponder(Some(self));
             }
-            let offset = self.offset_at_event(event);
-            let extend = event.modifierFlags().contains(NSEventModifierFlags::Shift);
+            let flags = event.modifierFlags();
             let clicks = event.clickCount();
+            self.ivars().box_anchor.set(None);
+            // ⌥-클릭/드래그: 박스(열) 선택.
+            if flags.contains(NSEventModifierFlags::Option) && clicks == 1 {
+                let at = self.column_at_event(event);
+                self.ivars().box_anchor.set(Some(at));
+                return self.change(false, |e| e.select_box(at, at));
+            }
+            let offset = self.offset_at_event(event);
+            // ⌘-클릭: 커서 하나 더 (있던 자리면 없앰).
+            if flags.contains(NSEventModifierFlags::Command) && clicks == 1 {
+                return self.change(false, |e| e.add_cursor(offset));
+            }
+            let extend = flags.contains(NSEventModifierFlags::Shift);
             self.change(false, |e| match clicks {
                 2 => e.select_word_at(offset),
                 n if n >= 3 => e.select_line_at(offset),
@@ -131,8 +145,32 @@ define_class!(
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
             self.autoscroll(event);
+            if let Some(anchor) = self.ivars().box_anchor.get() {
+                let at = self.column_at_event(event);
+                return self.change(false, |e| e.select_box(anchor, at));
+            }
             let offset = self.offset_at_event(event);
             self.change(false, |e| e.set_cursor(offset, true));
+        }
+
+        #[unsafe(method(addNextOccurrence:))]
+        fn add_next_occurrence(&self, _sender: Option<&AnyObject>) {
+            self.commit_marked_text();
+            self.change(false, |e| {
+                e.add_next_occurrence();
+            });
+        }
+
+        #[unsafe(method(addCursorAbove:))]
+        fn add_cursor_above(&self, _sender: Option<&AnyObject>) {
+            self.commit_marked_text();
+            self.change(false, |e| e.add_cursor_vertically(-1));
+        }
+
+        #[unsafe(method(addCursorBelow:))]
+        fn add_cursor_below(&self, _sender: Option<&AnyObject>) {
+            self.commit_marked_text();
+            self.change(false, |e| e.add_cursor_vertically(1));
         }
 
         #[unsafe(method(selectAll:))]
@@ -329,6 +367,7 @@ impl EditorView {
             ascent,
             char_width,
             content_width: Cell::new(0.0),
+            box_anchor: Cell::new(None),
         };
         let this = Self::alloc(mtm).set_ivars(ivars);
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(100.0, 100.0));
@@ -699,9 +738,7 @@ impl EditorView {
             s if s == sel!(deleteToBeginningOfLine:) => Editor::delete_to_line_start,
             s if s == sel!(insertNewline:) || s == sel!(insertLineBreak:) => Editor::insert_newline,
             s if s == sel!(insertTab:) => |e| e.insert("\t"),
-            s if s == sel!(cancelOperation:) => {
-                return self.change(false, |e| e.set_cursor(e.head(), false));
-            }
+            s if s == sel!(cancelOperation:) => return self.change(false, Editor::cancel),
             _ => return, // 모르는 명령은 조용히 무시한다.
         };
         self.change(true, edit);
@@ -726,8 +763,16 @@ impl EditorView {
         let iv = self.ivars();
         let columns = {
             let editor = iv.editor.borrow();
-            let line = editor.buffer().line_of_offset(editor.head());
-            column_at(&editor.buffer().line(line), usize::MAX)
+            let buffer = editor.buffer();
+            let width_of =
+                |offset: usize| column_at(&buffer.line(buffer.line_of_offset(offset)), usize::MAX);
+            // 커서가 아주 많으면(수십만 줄 박스 등) 앞쪽 일부와 주 커서만 본다.
+            editor
+                .selections()
+                .iter()
+                .take(10_000)
+                .map(|s| width_of(s.head))
+                .fold(width_of(editor.head()), usize::max)
         };
         let width = (columns.min(MAX_DRAW_CHARS) as f64 * iv.char_width + 2.0 * PAD_X).ceil();
         if width > iv.content_width.get() {
@@ -846,6 +891,27 @@ impl EditorView {
         iv.editor.borrow().buffer().line_start(line) + byte
     }
 
+    /// 마우스 위치의 (줄, 칸). 박스 선택용이라 줄 끝을 넘어간 빈 곳도 칸으로 센다.
+    fn column_at_event(&self, event: &NSEvent) -> (usize, usize) {
+        let point = self.convertPoint_fromView(event.locationInWindow(), None);
+        let iv = self.ivars();
+        let count = iv.editor.borrow().buffer().line_count();
+        let line = (((point.y - PAD_Y) / iv.line_height).floor().max(0.0) as usize).min(count - 1);
+        let text = iv.editor.borrow().buffer().line(line);
+        let text = text.strip_suffix('\r').unwrap_or(&text);
+        let (display, ct_line) = self.layout_line(line);
+        let x = (point.x - PAD_X).max(0.0);
+        let end_x = x_at(&ct_line, display.utf16_at(text.len()));
+        if x > end_x {
+            let beyond = ((x - end_x) / iv.char_width).round() as usize;
+            return (line, column_at(text, usize::MAX) + beyond);
+        }
+        // SAFETY: 유효한 줄.
+        let index = unsafe { ct_line.string_index_for_position(CGPoint::new(x, 0.0)) };
+        let byte = display.byte_at_utf16(index.max(0) as usize).min(text.len());
+        (line, column_at(text, byte))
+    }
+
     // ── 그리기 ────────────────────────────────────────────
 
     fn draw(&self, dirty: NSRect) {
@@ -871,16 +937,31 @@ impl EditorView {
         );
 
         let lh = iv.line_height;
-        let (line_count, selection) = {
-            let editor = iv.editor.borrow();
-            (editor.buffer().line_count(), editor.selection())
-        };
+        let line_count = iv.editor.borrow().buffer().line_count();
         let (head_line, _) = self.head_position();
         let first = ((dirty.origin.y - PAD_Y) / lh).floor().max(0.0) as usize;
         let end = ((dirty.origin.y + dirty.size.height - PAD_Y) / lh)
             .ceil()
             .max(0.0) as usize;
         let end = end.min(line_count);
+        if first >= end {
+            return;
+        }
+        // 보이는 줄에 걸친 선택만 (선택은 위치 순이라 이분 탐색으로 찾는다).
+        let (visible, primary_head) = {
+            let editor = iv.editor.borrow();
+            let buffer = editor.buffer();
+            let from = buffer.line_start(first);
+            let to = buffer.line_range(end - 1).end;
+            let all = editor.selections();
+            let skip = all.partition_point(|s| s.range().end < from);
+            let visible: Vec<Selection> = all[skip..]
+                .iter()
+                .take_while(|s| s.range().start <= to)
+                .copied()
+                .collect();
+            (visible, editor.head())
+        };
         let is_key = self.window().is_some_and(|w| w.isKeyWindow());
         // 보이는 줄의 강조 구간. 없으면 줄마다 빈 목록.
         let spans: Vec<Vec<Span>> = match iv.highlighter.borrow_mut().as_mut() {
@@ -900,7 +981,14 @@ impl EditorView {
             let (display, ct_line) = self.layout_line(line);
 
             // 선택 배경
-            if selection.start <= range.end && selection.end > range.start {
+            selection_color.setFill();
+            for selection in visible.iter().map(Selection::range) {
+                if selection.is_empty()
+                    || selection.start > range.end
+                    || selection.end <= range.start
+                {
+                    continue;
+                }
                 let a = selection.start.max(range.start) - range.start;
                 let b = selection.end.min(range.end) - range.start;
                 let x0 = x_at(&ct_line, display.utf16_at(a));
@@ -908,7 +996,6 @@ impl EditorView {
                 if selection.end > range.end {
                     x1 += iv.char_width; // 줄바꿈까지 선택됨
                 }
-                selection_color.setFill();
                 NSRectFill(NSRect::new(
                     NSPoint::new(PAD_X + x0, top),
                     NSSize::new(x1 - x0, lh),
@@ -929,6 +1016,17 @@ impl EditorView {
                 unsafe { colored.as_ref().unwrap_or(&ct_line).draw(&cg) };
             }
 
+            // 다른 커서들. 주 커서는 조합 중 글자와 함께 따로 그린다.
+            NSColor::textColor().setFill();
+            for sel in &visible {
+                if sel.head != primary_head && (range.start..=range.end).contains(&sel.head) {
+                    let x = PAD_X + x_at(&ct_line, display.utf16_at(sel.head - range.start));
+                    NSRectFill(NSRect::new(
+                        NSPoint::new(x, top),
+                        NSSize::new(CARET_WIDTH, lh),
+                    ));
+                }
+            }
             if line == head_line {
                 self.draw_caret_decorations(&display, &ct_line, top);
             }
