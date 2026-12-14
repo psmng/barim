@@ -19,7 +19,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSAlert", "NSClipView", "NSControl", "NSEvent", "NSTextInputClient", "NSTextInputContext", "NSButton", "NSPasteboard", "NSRulerView", "NSTextField", "NSCell",
 ] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
-    "std", "CFString", "CFDictionary", "CFAttributedString", "CFNumber", "CFCGTypes",
+    "std", "CFString", "CFDictionary", "CFAttributedString", "CFNumber", "CFCGTypes", "CFData",
 ] }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
     "std", "CGContext",

@@ -2,6 +2,7 @@
 
 mod buffer;
 mod editor;
+pub mod encoding;
 pub mod file;
 mod history;
 pub mod layout;

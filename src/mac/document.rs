@@ -6,19 +6,22 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
+use barim::text::encoding::Encoding;
 use barim::text::file;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication,
-    NSBackingStoreType, NSColor, NSModalResponseOK, NSSavePanel, NSScrollView, NSWindow,
-    NSWindowDelegate, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode,
+    NSBackingStoreType, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSMenuItem,
+    NSModalResponseOK, NSSavePanel, NSScrollView, NSWindow, NSWindowDelegate, NSWindowOrderingMode,
+    NSWindowStyleMask, NSWindowTabbingMode,
 };
 use objc2_foundation::{
     NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, ns_string,
 };
 
+use super::codec::CfCodec;
 use super::editor_view::EditorView;
 use super::line_numbers::LineNumberRuler;
 use super::recent_menu;
@@ -38,8 +41,10 @@ pub struct Ivars {
     editor: Retained<EditorView>,
     /// 파일 경로. 새 문서면 없음.
     path: RefCell<Option<PathBuf>>,
-    /// 열 때 UTF-8이 아니어서 글자를 바꿔 읽었는지.
-    lossy: Cell<bool>,
+    /// 파일 인코딩. 저장할 때 이 인코딩으로 쓴다.
+    encoding: Cell<Encoding>,
+    /// 파일에 실제로 쓰여 있는 인코딩. `encoding`과 다르면 저장할 것이 있다.
+    saved_encoding: Cell<Encoding>,
 }
 
 define_class!(
@@ -75,6 +80,42 @@ define_class!(
         fn save_document_as(&self, _sender: Option<&AnyObject>) {
             self.save(true);
         }
+
+        /// 파일 > 인코딩 지정해서 다시 열기 > (인코딩). tag가 Encoding::ALL 번호.
+        #[unsafe(method(reopenWithEncoding:))]
+        fn reopen_with_encoding(&self, sender: Option<&NSMenuItem>) {
+            if let Some(encoding) = sender.and_then(encoding_of) {
+                self.reopen(encoding);
+            }
+        }
+
+        /// 파일 > 저장할 인코딩 > (인코딩). 다음 저장부터 이 인코딩으로 쓴다.
+        #[unsafe(method(setSaveEncoding:))]
+        fn set_save_encoding(&self, sender: Option<&NSMenuItem>) {
+            if let Some(encoding) = sender.and_then(encoding_of)
+                && encoding != self.ivars().encoding.get()
+            {
+                self.ivars().encoding.set(encoding);
+                self.update_title();
+            }
+        }
+
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            match item.action() {
+                Some(s) if s == sel!(setSaveEncoding:) => {
+                    let current = encoding_of(item) == Some(self.ivars().encoding.get());
+                    item.setState(if current {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                    true
+                }
+                Some(s) if s == sel!(reopenWithEncoding:) => self.ivars().path.borrow().is_some(),
+                _ => true,
+            }
+        }
     }
 );
 
@@ -86,7 +127,8 @@ impl Document {
             window,
             editor,
             path: RefCell::new(None),
-            lossy: Cell::new(false),
+            encoding: Cell::new(Encoding::Utf8),
+            saved_encoding: Cell::new(Encoding::Utf8),
         };
         let this: Retained<Self> = {
             let this = Self::alloc(mtm).set_ivars(ivars);
@@ -112,6 +154,12 @@ impl Document {
         self.ivars().path.borrow().clone()
     }
 
+    /// 저장하지 않은 변경이 있는지 (글 또는 저장할 인코딩).
+    fn is_dirty(&self) -> bool {
+        let iv = self.ivars();
+        self.editor().is_modified() || iv.encoding.get() != iv.saved_encoding.get()
+    }
+
     /// 파일 없이, 고치지도 않은 빈 문서인지 (파일을 열면 이 자리를 쓴다).
     pub fn is_blank(&self) -> bool {
         self.ivars().path.borrow().is_none()
@@ -123,7 +171,8 @@ impl Document {
     pub fn set_loaded(&self, loaded: file::Loaded, path: PathBuf) {
         self.editor().set_buffer(loaded.buffer);
         self.ivars().path.replace(Some(path));
-        self.ivars().lossy.set(loaded.lossy);
+        self.ivars().encoding.set(loaded.encoding);
+        self.ivars().saved_encoding.set(loaded.encoding);
         self.update_title();
     }
 
@@ -162,24 +211,43 @@ impl Document {
                 window.setTitle(&NSString::from_str(UNTITLED));
             }
         }
-        window.setDocumentEdited(self.editor().is_modified());
+        window.setDocumentEdited(self.is_dirty());
+        // 부제목: 인코딩 · 줄바꿈
+        let newline = match self.editor().with_editor(|e| e.newline()) {
+            "\r\n" => "CRLF",
+            _ => "LF",
+        };
+        let subtitle = format!("{} · {newline}", self.ivars().encoding.get().name());
+        window.setSubtitle(&NSString::from_str(&subtitle));
+    }
+
+    /// 파일을 지정한 인코딩으로 다시 읽는다. 고친 내용이 있으면 먼저 묻는다.
+    fn reopen(&self, encoding: Encoding) {
+        let Some(path) = self.path() else {
+            return;
+        };
+        if self.is_dirty() {
+            let message = format!("{}(으)로 다시 열까요?", encoding.name());
+            let detail = "다시 열면 저장하지 않은 변경 사항이 사라집니다.";
+            let choice = alert(self.mtm(), &message, detail, &["다시 열기", "취소"]);
+            if choice != NSAlertFirstButtonReturn {
+                return;
+            }
+        }
+        match file::load(&path, Some(encoding), &CfCodec) {
+            Ok(loaded) => self.set_loaded(loaded, path),
+            Err(err) => {
+                let message = format!("“{}”을(를) 다시 열 수 없습니다.", self.display_name());
+                alert(self.mtm(), &message, &err.to_string(), &["확인"]);
+            }
+        }
     }
 
     /// 저장한다. 경로가 없거나 `ask_path`면 저장 창을 띄운다. 저장했으면 true.
     pub fn save(&self, ask_path: bool) -> bool {
         let current = self.path();
         let path = match current {
-            Some(path) if !ask_path => {
-                // 깨진 글자로 읽은 파일을 같은 자리에 저장하면 원래 바이트가 사라진다.
-                if self.ivars().lossy.get() {
-                    let detail = "UTF-8이 아닌 부분을 �로 바꿔 읽었습니다. 저장하면 그 부분의 원래 내용이 사라집니다.";
-                    let choice = alert(self.mtm(), "그래도 저장할까요?", detail, &["저장", "취소"]);
-                    if choice != NSAlertFirstButtonReturn {
-                        return false;
-                    }
-                }
-                path
-            }
+            Some(path) if !ask_path => path,
             _ => match self.ask_save_path() {
                 Some(path) => path,
                 None => return false,
@@ -187,7 +255,20 @@ impl Document {
         };
 
         let editor = self.editor();
-        if let Err(err) = editor.with_editor(|e| file::save(&path, e.buffer())) {
+        let encoding = self.ivars().encoding.get();
+        let written = editor.with_editor(|e| file::save(&path, e.buffer(), encoding, &CfCodec));
+        if let Err(err) = written {
+            if file::is_unrepresentable(&err) {
+                let message = format!("{}에 없는 글자가 있어 저장할 수 없습니다.", encoding.name());
+                let detail = "UTF-8로 저장하면 모든 글자를 저장할 수 있습니다.";
+                let choice = alert(self.mtm(), &message, detail, &["UTF-8로 저장", "취소"]);
+                if choice == NSAlertFirstButtonReturn {
+                    self.ivars().encoding.set(Encoding::Utf8);
+                    self.ivars().path.replace(Some(path));
+                    return self.save(false);
+                }
+                return false;
+            }
             let message = format!("“{}”을(를) 저장할 수 없습니다.", path.display());
             alert(self.mtm(), &message, &err.to_string(), &["확인"]);
             return false;
@@ -196,7 +277,7 @@ impl Document {
         let path = std::fs::canonicalize(&path).unwrap_or(path);
         recent_menu::note(&path);
         self.ivars().path.replace(Some(path));
-        self.ivars().lossy.set(false);
+        self.ivars().saved_encoding.set(encoding);
         self.update_title();
         true
     }
@@ -220,7 +301,7 @@ impl Document {
 
     /// 수정된 문서를 버려도 되는지 묻는다. 저장했거나 버리기로 했으면 true.
     pub fn confirm_discard(&self) -> bool {
-        if !self.editor().is_modified() {
+        if !self.is_dirty() {
             return true;
         }
         // 어느 문서를 묻는지 보이게 그 탭을 앞으로.
@@ -257,6 +338,13 @@ impl Document {
             let _ = Retained::autorelease_ptr(doc);
         }
     }
+}
+
+/// 인코딩 메뉴 항목의 tag → 인코딩.
+fn encoding_of(item: &NSMenuItem) -> Option<Encoding> {
+    usize::try_from(item.tag())
+        .ok()
+        .and_then(|i| Encoding::ALL.get(i).copied())
 }
 
 /// 열린 문서들 (앞에서부터 연 순서).
