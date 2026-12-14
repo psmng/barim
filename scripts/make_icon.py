@@ -3,7 +3,7 @@
 
 글씨는 이름처럼 먹색에서 옥색으로 바림(번지듯 옅어짐)된다.
 쓰는 법: python3 scripts/make_icon.py 글꼴.ttf assets/icon.png
-글꼴은 저장소에 넣지 않는다 (예: Google Fonts의 나눔명조 ExtraBold, OFL).
+글꼴은 저장소에 넣지 않는다 (예: Google Fonts의 고운바탕 Bold, OFL).
 """
 import sys
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
