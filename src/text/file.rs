@@ -20,7 +20,23 @@ pub struct Loaded {
 /// `forced`로 못 읽으면 InvalidData 오류.
 pub fn load(path: &Path, forced: Option<Encoding>, codec: &dyn Codec) -> io::Result<Loaded> {
     let bytes = fs::read(path)?;
-    let guess = forced.unwrap_or_else(|| Encoding::detect(&bytes));
+    // 대부분인 UTF-8은 한 번만 훑고 복사 없이 넘긴다.
+    let (bytes, guess) = match forced.or_else(|| Encoding::detect_marked(&bytes)) {
+        Some(encoding) => (bytes, encoding),
+        None => match String::from_utf8(bytes) {
+            Ok(text) => {
+                return Ok(Loaded {
+                    buffer: Buffer::from_bytes(text.into_bytes()),
+                    encoding: Encoding::Utf8,
+                });
+            }
+            Err(err) => {
+                let bytes = err.into_bytes();
+                let guess = Encoding::detect_legacy(&bytes);
+                (bytes, guess)
+            }
+        },
+    };
     let (text, encoding) = match encoding::decode(bytes, guess, codec) {
         Ok(text) => (text, guess),
         Err(_) if forced.is_some() => {
@@ -39,42 +55,16 @@ pub fn load(path: &Path, forced: Option<Encoding>, codec: &dyn Codec) -> io::Res
     })
 }
 
-/// 저장하려는 인코딩에 없는 글자가 있을 때의 오류 (io::Error 안에 든다).
-#[derive(Debug)]
-pub struct Unrepresentable(pub Encoding);
-
-impl std::fmt::Display for Unrepresentable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}에 없는 글자가 있습니다.", self.0.name())
-    }
-}
-
-impl std::error::Error for Unrepresentable {}
-
-/// `save`가 인코딩에 없는 글자 때문에 실패했는지.
-pub fn is_unrepresentable(err: &io::Error) -> bool {
-    err.get_ref().is_some_and(|e| e.is::<Unrepresentable>())
-}
+pub use super::encoding::is_unrepresentable;
 
 /// 버퍼를 파일에 저장한다.
 ///
 /// 같은 폴더의 임시 파일에 다 쓰고 디스크에 확실히 내린 뒤 이름을 바꿔치기한다.
 /// 저장 도중 앱이 죽거나 디스크가 꽉 차도 원래 파일은 멀쩡하다.
 /// 원래 파일의 권한은 유지하고, 심볼릭 링크면 링크가 가리키는 파일을 바꾼다.
-/// UTF-8은 버퍼 조각을 그대로 쓰고, 다른 인코딩은 통째로 바꿔서 쓴다.
+/// UTF-8은 버퍼 조각을 그대로 쓰고, 다른 인코딩은 조금씩 바꿔 쓴다. 인코딩에 없는
+/// 글자가 있으면 원래 파일은 그대로 두고 오류 ([`is_unrepresentable`]).
 pub fn save(path: &Path, buffer: &Buffer, encoding: Encoding, codec: &dyn Codec) -> io::Result<()> {
-    let converted = match encoding {
-        Encoding::Utf8 | Encoding::Utf8Bom => None,
-        _ => match encoding::encode(&buffer.text(), encoding, codec) {
-            Some(bytes) => Some(bytes),
-            None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    Unrepresentable(encoding),
-                ));
-            }
-        },
-    };
     let target = resolve_symlink(path);
     let dir = target
         .parent()
@@ -91,15 +81,18 @@ pub fn save(path: &Path, buffer: &Buffer, encoding: Encoding, codec: &dyn Codec)
 
     let result = (|| {
         let mut file = File::create(&tmp)?;
-        match &converted {
-            Some(bytes) => file.write_all(bytes)?,
-            None => {
+        match encoding {
+            Encoding::Utf8 | Encoding::Utf8Bom => {
                 if encoding == Encoding::Utf8Bom {
                     file.write_all(&[0xEF, 0xBB, 0xBF])?;
                 }
                 for chunk in buffer.chunks() {
                     file.write_all(chunk)?;
                 }
+            }
+            _ => {
+                let text = buffer.text();
+                encoding::encode_into(&text, encoding, codec, &mut |bytes| file.write_all(bytes))?;
             }
         }
         file.sync_all()?;

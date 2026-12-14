@@ -4,6 +4,11 @@
 //! UTF-8, UTF-16, ISO 8859-1은 여기서 직접 바꾸고, 표가 큰 한국어·일본어
 //! 인코딩은 플랫폼 변환기([`Codec`], macOS는 CoreFoundation)에 맡긴다.
 //! 변환표를 바이너리에 넣지 않으려는 것이다.
+//!
+//! 플랫폼 변환기에는 약 1MB씩 나눠 넘긴다. 통째로 넘기면 변환기 안에서 파일
+//! 크기만 한 버퍼를 여러 개 만들고, macOS에서는 그 메모리가 돌아오지 않았다.
+
+use std::io;
 
 /// 지원하는 인코딩. 순서는 메뉴 순서다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +36,30 @@ pub trait Codec {
     fn encode(&self, encoding: Encoding, text: &str) -> Option<Vec<u8>>;
 }
 
+/// 저장하려는 인코딩에 없는 글자가 있을 때의 오류 (io::Error 안에 든다).
+#[derive(Debug)]
+pub struct Unrepresentable(pub Encoding);
+
+impl std::fmt::Display for Unrepresentable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}에 없는 글자가 있습니다.", self.0.name())
+    }
+}
+
+impl std::error::Error for Unrepresentable {}
+
+/// 인코딩에 없는 글자 때문에 난 오류인지.
+pub fn is_unrepresentable(err: &io::Error) -> bool {
+    err.get_ref().is_some_and(|e| e.is::<Unrepresentable>())
+}
+
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+
+/// 플랫폼 변환기에 한 번에 넘기는 크기.
+const CHUNK: usize = 1 << 20;
+
+/// CP949(코드 페이지 949)에 있지만 macOS 변환기가 모르는 글자.
+const CP949_EXTRA: [(char, [u8; 2]); 2] = [('€', [0xA2, 0xE6]), ('®', [0xA2, 0xE7])];
 
 impl Encoding {
     pub const ALL: [Encoding; 8] = [
@@ -67,32 +95,41 @@ impl Encoding {
     }
 
     /// 바이트를 보고 인코딩을 고른다.
-    ///
-    /// BOM → 올바른 UTF-8 → BOM 없는 UTF-16 → 한국어 → 일본어 → ISO 8859-1 순.
-    /// 한국어와 일본어는 바이트 모양만 본다 (둘 다 맞으면 한국어).
     pub fn detect(bytes: &[u8]) -> Encoding {
+        if let Some(e) = Self::detect_marked(bytes) {
+            e
+        } else if std::str::from_utf8(bytes).is_ok() {
+            Encoding::Utf8
+        } else {
+            Self::detect_legacy(bytes)
+        }
+    }
+
+    /// 앞부분만 보고 알 수 있는 인코딩: BOM, 또는 0 바이트가 많은 BOM 없는 UTF-16.
+    /// (UTF-8 검사보다 먼저 한다. 영어만 든 UTF-16도 올바른 UTF-8이기 때문이다.)
+    pub fn detect_marked(bytes: &[u8]) -> Option<Encoding> {
         if bytes.starts_with(UTF8_BOM) {
-            return Encoding::Utf8Bom;
+            Some(Encoding::Utf8Bom)
+        } else if bytes.starts_with(&[0xFF, 0xFE]) {
+            Some(Encoding::Utf16Le)
+        } else if bytes.starts_with(&[0xFE, 0xFF]) {
+            Some(Encoding::Utf16Be)
+        } else {
+            guess_utf16(bytes)
         }
-        if bytes.starts_with(&[0xFF, 0xFE]) {
-            return Encoding::Utf16Le;
+    }
+
+    /// UTF-8이 아닌 바이트의 인코딩. 바이트 모양과 자주 쓰는 글자 영역으로 고른다.
+    pub fn detect_legacy(bytes: &[u8]) -> Encoding {
+        let korean = cp949_stats(bytes);
+        let japanese = looks_like_shift_jis(bytes);
+        match korean {
+            Some(k) if k.looks_euc_jp() => Encoding::EucJp,
+            Some(k) if japanese && !k.looks_korean() => Encoding::ShiftJis,
+            Some(_) => Encoding::Cp949,
+            None if japanese => Encoding::ShiftJis,
+            None => Encoding::Latin1,
         }
-        if bytes.starts_with(&[0xFE, 0xFF]) {
-            return Encoding::Utf16Be;
-        }
-        if std::str::from_utf8(bytes).is_ok() {
-            return Encoding::Utf8;
-        }
-        if let Some(utf16) = guess_utf16(bytes) {
-            return utf16;
-        }
-        if looks_like_cp949(bytes) {
-            return Encoding::Cp949;
-        }
-        if looks_like_shift_jis(bytes) {
-            return Encoding::ShiftJis;
-        }
-        Encoding::Latin1
     }
 }
 
@@ -119,43 +156,155 @@ pub fn decode(bytes: Vec<u8>, encoding: Encoding, codec: &dyn Codec) -> Result<S
         Encoding::Utf16Le => decode_utf16(&bytes, u16::from_le_bytes),
         Encoding::Utf16Be => decode_utf16(&bytes, u16::from_be_bytes),
         Encoding::Latin1 => Some(bytes.iter().map(|&b| char::from(b)).collect()),
-        Encoding::Cp949 | Encoding::ShiftJis | Encoding::EucJp => codec.decode(encoding, &bytes),
+        Encoding::Cp949 | Encoding::ShiftJis | Encoding::EucJp => {
+            decode_legacy(&bytes, encoding, codec)
+        }
     };
     decoded.ok_or(bytes)
 }
 
-/// 글을 바이트로. 그 인코딩에 없는 글자가 있으면 None.
-/// (UTF-8은 저장할 때 버퍼 조각을 그대로 쓰므로 여기를 거치지 않아도 된다.)
-pub fn encode(text: &str, encoding: Encoding, codec: &dyn Codec) -> Option<Vec<u8>> {
+/// 글을 바이트로 바꿔 조금씩 `out`에 넘긴다. 그 인코딩에 없는 글자가 있으면
+/// [`Unrepresentable`]을 담은 InvalidData 오류 (그 전까지 넘긴 바이트는 버려야 한다).
+pub fn encode_into(
+    text: &str,
+    encoding: Encoding,
+    codec: &dyn Codec,
+    out: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let unrepresentable = || io::Error::new(io::ErrorKind::InvalidData, Unrepresentable(encoding));
     match encoding {
-        Encoding::Utf8 => Some(text.as_bytes().to_vec()),
-        Encoding::Utf8Bom => Some([UTF8_BOM, text.as_bytes()].concat()),
-        Encoding::Utf16Le => Some(encode_utf16(text, [0xFF, 0xFE], u16::to_le_bytes)),
-        Encoding::Utf16Be => Some(encode_utf16(text, [0xFE, 0xFF], u16::to_be_bytes)),
-        Encoding::Latin1 => text
-            .chars()
-            .map(|c| u8::try_from(u32::from(c)).ok())
-            .collect(),
-        Encoding::Cp949 | Encoding::ShiftJis | Encoding::EucJp => codec.encode(encoding, text),
+        Encoding::Utf8Bom => out(UTF8_BOM)?,
+        Encoding::Utf16Le => out(&[0xFF, 0xFE])?,
+        Encoding::Utf16Be => out(&[0xFE, 0xFF])?,
+        _ => {}
     }
+    for piece in text_chunks(text) {
+        match encoding {
+            Encoding::Utf8 | Encoding::Utf8Bom => out(piece.as_bytes())?,
+            Encoding::Utf16Le => out(&utf16_bytes(piece, u16::to_le_bytes))?,
+            Encoding::Utf16Be => out(&utf16_bytes(piece, u16::to_be_bytes))?,
+            Encoding::Latin1 => {
+                let bytes: Option<Vec<u8>> = piece
+                    .chars()
+                    .map(|c| u8::try_from(u32::from(c)).ok())
+                    .collect();
+                out(&bytes.ok_or_else(unrepresentable)?)?;
+            }
+            Encoding::Cp949 => {
+                // macOS 변환기가 모르는 글자는 직접 넣는다.
+                let mut rest = piece;
+                while let Some(at) = rest.find(['€', '®']) {
+                    let c = rest[at..].chars().next().expect("찾은 글자");
+                    let bytes = codec
+                        .encode(encoding, &rest[..at])
+                        .ok_or_else(unrepresentable)?;
+                    out(&bytes)?;
+                    let (_, extra) = CP949_EXTRA
+                        .iter()
+                        .find(|(e, _)| *e == c)
+                        .expect("표에 있다");
+                    out(extra)?;
+                    rest = &rest[at + c.len_utf8()..];
+                }
+                out(&codec.encode(encoding, rest).ok_or_else(unrepresentable)?)?;
+            }
+            Encoding::ShiftJis | Encoding::EucJp => {
+                out(&codec.encode(encoding, piece).ok_or_else(unrepresentable)?)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 글을 바이트로. 그 인코딩에 없는 글자가 있으면 None.
+pub fn encode(text: &str, encoding: Encoding, codec: &dyn Codec) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(text.len());
+    encode_into(text, encoding, codec, &mut |b| {
+        bytes.extend_from_slice(b);
+        Ok(())
+    })
+    .ok()?;
+    Some(bytes)
+}
+
+/// 글을 약 CHUNK 바이트씩, 글자 경계에서 자른다.
+fn text_chunks(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut end = rest.len().min(CHUNK);
+        while !rest.is_char_boundary(end) {
+            end += 1;
+        }
+        let (piece, tail) = rest.split_at(end);
+        rest = tail;
+        Some(piece)
+    })
+}
+
+/// 한국어·일본어 바이트를 약 CHUNK씩 나눠 변환기에 넘긴다.
+/// 0x40보다 작은 바이트(줄바꿈, 공백, 숫자 등)는 이 인코딩들에서 2바이트 글자의
+/// 일부가 될 수 없으므로 그 바로 뒤에서 자르면 글자가 갈리지 않는다.
+fn decode_legacy(bytes: &[u8], encoding: Encoding, codec: &dyn Codec) -> Option<String> {
+    let mut text = String::with_capacity(bytes.len() + bytes.len() / 2);
+    let mut start = 0;
+    while start < bytes.len() {
+        let mut end = (start + CHUNK).min(bytes.len());
+        if end < bytes.len() {
+            end = bytes[end..]
+                .iter()
+                .position(|&b| b < 0x40)
+                .map_or(bytes.len(), |i| end + i + 1);
+        }
+        let piece = &bytes[start..end];
+        if encoding == Encoding::Cp949 {
+            decode_cp949(piece, codec, &mut text)?;
+        } else {
+            text.push_str(&codec.decode(encoding, piece)?);
+        }
+        start = end;
+    }
+    Some(text)
+}
+
+/// CP949 조각을 바꾼다. macOS 변환기가 모르는 글자(€, ®)는 직접 넣는다.
+fn decode_cp949(piece: &[u8], codec: &dyn Codec, text: &mut String) -> Option<()> {
+    let mut from = 0;
+    let mut i = 0;
+    while i < piece.len() {
+        if piece[i] < 0x80 {
+            i += 1;
+            continue;
+        }
+        let pair = [piece[i], piece.get(i + 1).copied().unwrap_or(0)];
+        if let Some((c, _)) = CP949_EXTRA.iter().find(|(_, b)| *b == pair) {
+            text.push_str(&codec.decode(Encoding::Cp949, &piece[from..i])?);
+            text.push(*c);
+            from = i + 2;
+        }
+        i += 2;
+    }
+    text.push_str(&codec.decode(Encoding::Cp949, &piece[from..])?);
+    Some(())
 }
 
 fn decode_utf16(bytes: &[u8], read: fn([u8; 2]) -> u16) -> Option<String> {
     // BOM이 있으면 건너뛴다.
     let bom = bytes.len() >= 2 && read([bytes[0], bytes[1]]) == 0xFEFF;
     let body = if bom { &bytes[2..] } else { bytes };
-    if body.len() % 2 != 0 {
+    let (units, rest) = body.as_chunks::<2>();
+    if !rest.is_empty() {
         return None;
     }
-    let units = body.chunks_exact(2).map(|c| read([c[0], c[1]]));
-    char::decode_utf16(units)
+    char::decode_utf16(units.iter().map(|&u| read(u)))
         .collect::<Result<String, _>>()
         .ok()
 }
 
-fn encode_utf16(text: &str, bom: [u8; 2], write: fn(u16) -> [u8; 2]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(2 + text.len() * 2);
-    out.extend_from_slice(&bom);
+fn utf16_bytes(text: &str, write: fn(u16) -> [u8; 2]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() * 2);
     for unit in text.encode_utf16() {
         out.extend_from_slice(&write(unit));
     }
@@ -186,8 +335,36 @@ fn guess_utf16(bytes: &[u8]) -> Option<Encoding> {
     }
 }
 
-/// CP949 바이트 모양: ASCII, 또는 (81–FE)(41–5A, 61–7A, 81–FE).
-fn looks_like_cp949(bytes: &[u8]) -> bool {
+/// CP949로 읽었을 때 2바이트 글자들이 어느 영역에 있는지.
+#[derive(Debug, Default)]
+struct Cp949Stats {
+    /// 2바이트 글자 수.
+    pairs: usize,
+    /// 두 바이트가 모두 A1–FE (EUC-KR 본래 영역. 한국어 글은 거의 다 여기).
+    euc: usize,
+    /// 첫 바이트가 A4, A5 (EUC-JP의 히라가나·가타카나, EUC-KR에서는 자모·기호).
+    kana: usize,
+    /// 첫 바이트가 B0–C8 (EUC-KR의 한글 음절, EUC-JP에서는 한자 일부).
+    hangul: usize,
+}
+
+impl Cp949Stats {
+    fn looks_korean(&self) -> bool {
+        self.euc * 2 >= self.pairs
+    }
+
+    fn looks_euc_jp(&self) -> bool {
+        // 일본어 글은 가나가 많고(대개 절반 이상), 한국어 글은 음절이 자모보다 많다.
+        self.pairs > 0
+            && self.euc * 10 >= self.pairs * 9
+            && self.kana * 5 >= self.pairs
+            && self.kana > self.hangul
+    }
+}
+
+/// CP949 바이트 모양(ASCII, 또는 (81–FE)(41–5A, 61–7A, 81–FE))이면 영역 통계.
+fn cp949_stats(bytes: &[u8]) -> Option<Cp949Stats> {
+    let mut stats = Cp949Stats::default();
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
@@ -196,14 +373,24 @@ fn looks_like_cp949(bytes: &[u8]) -> bool {
             continue;
         }
         if !(0x81..=0xFE).contains(&b) {
-            return false;
+            return None;
         }
-        match bytes.get(i + 1) {
-            Some(0x41..=0x5A | 0x61..=0x7A | 0x81..=0xFE) => i += 2,
-            _ => return false,
+        let t = *bytes.get(i + 1)?;
+        if !matches!(t, 0x41..=0x5A | 0x61..=0x7A | 0x81..=0xFE) {
+            return None;
         }
+        stats.pairs += 1;
+        if b >= 0xA1 && t >= 0xA1 {
+            stats.euc += 1;
+            match b {
+                0xA4 | 0xA5 => stats.kana += 1,
+                0xB0..=0xC8 => stats.hangul += 1,
+                _ => {}
+            }
+        }
+        i += 2;
     }
-    true
+    Some(stats)
 }
 
 /// Shift_JIS(CP932) 바이트 모양: ASCII, 반각 가나(A1–DF),
@@ -303,6 +490,68 @@ pub(crate) mod tests {
         assert_eq!(Encoding::detect(b"\x80\xFF"), Encoding::Latin1);
         // 잘린 2바이트 글자.
         assert_eq!(Encoding::detect(b"abc\x81"), Encoding::Latin1);
+    }
+
+    #[test]
+    fn tells_korean_and_japanese_apart() {
+        // "한글 문서" (CP949)
+        assert_eq!(
+            Encoding::detect(b"\xC7\xD1\xB1\xDB \xB9\xAE\xBC\xAD"),
+            Encoding::Cp949
+        );
+        // "ㅋㅋㅋ 진짜" (CP949): 자모가 있어도 음절이 더 많으면 한국어.
+        assert_eq!(
+            Encoding::detect(b"\xA4\xBB\xA4\xBB\xA4\xBB \xC1\xF8\xC2\xA5\xB4\xD9\xB0\xED"),
+            Encoding::Cp949
+        );
+        // "こんにちは" (Shift_JIS): CP949 모양이지만 EUC-KR 영역이 아니다.
+        assert_eq!(
+            Encoding::detect(b"\x82\xB1\x82\xF1\x82\xC9\x82\xBF\x82\xCD"),
+            Encoding::ShiftJis
+        );
+        // "こんにちは" (EUC-JP): 가나 영역뿐이다.
+        assert_eq!(
+            Encoding::detect(b"\xA4\xB3\xA4\xF3\xA4\xCB\xA4\xC1\xA4\xCF"),
+            Encoding::EucJp
+        );
+        // 영어만 든 BOM 없는 UTF-16LE는 UTF-8로도 올바르지만 UTF-16으로 본다.
+        let le: Vec<u8> = "just ascii"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(Encoding::detect(&le), Encoding::Utf16Le);
+    }
+
+    #[test]
+    fn cp949_extra_chars_bypass_codec() {
+        // €, ®는 시험용 변환기도 모르지만 직접 처리된다.
+        let bytes = b"\xA2\xE6\xC7\xD1\xA2\xE7 a".to_vec();
+        assert_eq!(
+            decode(bytes.clone(), Encoding::Cp949, &FakeCodec).unwrap(),
+            "€한® a"
+        );
+        assert_eq!(
+            encode("€한® a", Encoding::Cp949, &FakeCodec).unwrap(),
+            bytes
+        );
+    }
+
+    #[test]
+    fn large_legacy_text_is_split_without_breaking_chars() {
+        // CHUNK보다 길고 공백이 드문 글: 공백·줄바꿈 뒤에서만 자른다.
+        let mut bytes = Vec::new();
+        let mut text = String::new();
+        while bytes.len() < 3 * CHUNK {
+            bytes.extend_from_slice(&[0xC7, 0xD1].repeat(1000));
+            bytes.push(b'\n');
+            text.push_str(&"한".repeat(1000));
+            text.push('\n');
+        }
+        assert_eq!(
+            decode(bytes.clone(), Encoding::Cp949, &FakeCodec).unwrap(),
+            text
+        );
+        assert_eq!(encode(&text, Encoding::Cp949, &FakeCodec).unwrap(), bytes);
     }
 
     #[test]

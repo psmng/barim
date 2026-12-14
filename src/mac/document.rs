@@ -43,8 +43,8 @@ pub struct Ivars {
     path: RefCell<Option<PathBuf>>,
     /// 파일 인코딩. 저장할 때 이 인코딩으로 쓴다.
     encoding: Cell<Encoding>,
-    /// 저장할 인코딩을 바꿨는데 아직 저장하지 않았는지.
-    encoding_changed: Cell<bool>,
+    /// 파일에 실제로 쓰여 있는 인코딩. `encoding`과 다르면 저장할 것이 있다.
+    saved_encoding: Cell<Encoding>,
 }
 
 define_class!(
@@ -96,7 +96,6 @@ define_class!(
                 && encoding != self.ivars().encoding.get()
             {
                 self.ivars().encoding.set(encoding);
-                self.ivars().encoding_changed.set(true);
                 self.update_title();
             }
         }
@@ -129,7 +128,7 @@ impl Document {
             editor,
             path: RefCell::new(None),
             encoding: Cell::new(Encoding::Utf8),
-            encoding_changed: Cell::new(false),
+            saved_encoding: Cell::new(Encoding::Utf8),
         };
         let this: Retained<Self> = {
             let this = Self::alloc(mtm).set_ivars(ivars);
@@ -157,7 +156,8 @@ impl Document {
 
     /// 저장하지 않은 변경이 있는지 (글 또는 저장할 인코딩).
     fn is_dirty(&self) -> bool {
-        self.editor().is_modified() || self.ivars().encoding_changed.get()
+        let iv = self.ivars();
+        self.editor().is_modified() || iv.encoding.get() != iv.saved_encoding.get()
     }
 
     /// 파일 없이, 고치지도 않은 빈 문서인지 (파일을 열면 이 자리를 쓴다).
@@ -172,7 +172,7 @@ impl Document {
         self.editor().set_buffer(loaded.buffer);
         self.ivars().path.replace(Some(path));
         self.ivars().encoding.set(loaded.encoding);
-        self.ivars().encoding_changed.set(false);
+        self.ivars().saved_encoding.set(loaded.encoding);
         self.update_title();
     }
 
@@ -264,7 +264,6 @@ impl Document {
                 let choice = alert(self.mtm(), &message, detail, &["UTF-8로 저장", "취소"]);
                 if choice == NSAlertFirstButtonReturn {
                     self.ivars().encoding.set(Encoding::Utf8);
-                    self.ivars().encoding_changed.set(true);
                     self.ivars().path.replace(Some(path));
                     return self.save(false);
                 }
@@ -278,7 +277,7 @@ impl Document {
         let path = std::fs::canonicalize(&path).unwrap_or(path);
         recent_menu::note(&path);
         self.ivars().path.replace(Some(path));
-        self.ivars().encoding_changed.set(false);
+        self.ivars().saved_encoding.set(encoding);
         self.update_title();
         true
     }

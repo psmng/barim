@@ -1,12 +1,11 @@
 //! 메인 메뉴바. 동작은 AppKit 표준 셀렉터를 응답 체인으로 보낸다.
 
+use barim::text::encoding::Encoding;
+use objc2::rc::Retained;
 use objc2::runtime::Sel;
 use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
 use objc2_foundation::{NSString, ns_string};
-
-use barim::text::encoding::Encoding;
-use objc2::rc::Retained;
 
 use super::recent_menu;
 
@@ -94,7 +93,7 @@ fn add_submenu(
     mtm: MainThreadMarker,
     title: &NSString,
     items: &[Item],
-) -> objc2::rc::Retained<NSMenu> {
+) -> Retained<NSMenu> {
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), title);
     for item in items {
         let entry = match item {
