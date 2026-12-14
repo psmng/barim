@@ -178,6 +178,11 @@ impl Editor {
         &self.buffer
     }
 
+    /// 이 문서의 줄바꿈 ("\n" 또는 "\r\n").
+    pub fn newline(&self) -> &'static str {
+        self.newline
+    }
+
     /// 커서 위치.
     pub fn head(&self) -> usize {
         self.head

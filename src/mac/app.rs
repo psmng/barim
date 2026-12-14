@@ -18,6 +18,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol};
 
+use super::codec::CfCodec;
 use super::document::{self, Document, alert};
 use super::find_panel::FindPanel;
 use super::{menu, recent_menu};
@@ -210,7 +211,7 @@ impl AppDelegate {
         }
 
         let started = Instant::now();
-        let loaded = match file::load(&absolute) {
+        let loaded = match file::load(&absolute, None, &CfCodec) {
             Ok(loaded) => loaded,
             Err(err) => {
                 recent_menu::remove(&absolute);

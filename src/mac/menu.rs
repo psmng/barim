@@ -5,6 +5,9 @@ use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
 use objc2_foundation::{NSString, ns_string};
 
+use barim::text::encoding::Encoding;
+use objc2::rc::Retained;
+
 use super::recent_menu;
 
 /// 메뉴바를 만들어 앱에 붙인다.
@@ -41,6 +44,13 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
     );
     // "열기…" 바로 밑에 최근 사용한 파일.
     file_menu.insertItem_atIndex(&recent_menu::install(mtm), 2);
+    file_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    file_menu.addItem(&encoding_menu(
+        mtm,
+        "인코딩 지정해서 다시 열기",
+        sel!(reopenWithEncoding:),
+    ));
+    file_menu.addItem(&encoding_menu(mtm, "저장할 인코딩", sel!(setSaveEncoding:)));
 
     add_submenu(
         &bar,
@@ -107,4 +117,27 @@ fn add_submenu(
     holder.setSubmenu(Some(&menu));
     bar.addItem(&holder);
     menu
+}
+
+/// 인코딩 목록 하위 메뉴. 항목의 tag가 `Encoding::ALL` 번호다.
+fn encoding_menu(mtm: MainThreadMarker, title: &str, action: Sel) -> Retained<NSMenuItem> {
+    let title = NSString::from_str(title);
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &title);
+    for (i, encoding) in Encoding::ALL.iter().enumerate() {
+        // SAFETY: 문서(창 델리게이트)에 정의된 셀렉터.
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(encoding.name()),
+                Some(action),
+                ns_string!(""),
+            )
+        };
+        item.setTag(i as isize);
+        menu.addItem(&item);
+    }
+    let holder = NSMenuItem::new(mtm);
+    holder.setTitle(&title);
+    holder.setSubmenu(Some(&menu));
+    holder
 }
