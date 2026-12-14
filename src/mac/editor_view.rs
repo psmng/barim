@@ -97,7 +97,9 @@ define_class!(
         fn key_down(&self, event: &NSEvent) {
             // 입력기에 먼저 넘긴다. 글자는 insertText/setMarkedText로,
             // 방향키 같은 명령은 doCommandBySelector로 돌아온다.
+            ime_log(format_args!("keyDown chars={:?}", event.characters().map(|c| c.to_string())));
             self.interpretKeyEvents(&NSArray::from_slice(&[event]));
+            self.log_state("after keyDown");
         }
 
         #[unsafe(method(mouseDown:))]
@@ -154,20 +156,27 @@ define_class!(
 
     unsafe impl NSTextInputClient for EditorView {
         #[unsafe(method(insertText:replacementRange:))]
-        fn insert_text(&self, string: &AnyObject, _replacement: NSRange) {
+        fn insert_text(&self, string: &AnyObject, replacement: NSRange) {
             let text = string_of(string);
+            ime_log(format_args!("insertText {text:?} replacement={}", fmt_range(replacement)));
             self.ivars().marked.replace(None);
             self.change(true, |e| e.insert(&text));
         }
 
         #[unsafe(method(doCommandBySelector:))]
         fn do_command(&self, selector: Sel) {
+            ime_log(format_args!("doCommandBySelector {}", selector.name().to_string_lossy()));
             self.command(selector);
         }
 
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
-        fn set_marked_text(&self, string: &AnyObject, selected: NSRange, _replacement: NSRange) {
+        fn set_marked_text(&self, string: &AnyObject, selected: NSRange, replacement: NSRange) {
             let text = string_of(string);
+            ime_log(format_args!(
+                "setMarkedText {text:?} selected={} replacement={}",
+                fmt_range(selected),
+                fmt_range(replacement)
+            ));
             // 조합을 시작할 때 선택된 글자가 있으면 지운다 (덮어쓰기).
             if self.ivars().editor.borrow().has_selection() {
                 self.change(true, |e| e.insert(""));
@@ -179,18 +188,21 @@ define_class!(
 
         #[unsafe(method(unmarkText))]
         fn unmark_text(&self) {
+            ime_log(format_args!("unmarkText"));
             self.commit_marked_text();
         }
 
         #[unsafe(method(selectedRange))]
         fn selected_range(&self) -> NSRange {
             let (start, len) = self.line_local_selection();
+            ime_log(format_args!("selectedRange -> {start},{len}"));
             NSRange::new(start, len)
         }
 
         #[unsafe(method(markedRange))]
         fn marked_range(&self) -> NSRange {
             let len = self.ivars().marked.borrow().as_ref().map(|m| m.text.encode_utf16().count());
+            ime_log(format_args!("markedRange (marked utf16 len {len:?})"));
             match len {
                 Some(len) => NSRange::new(self.line_local_selection().0, len),
                 None => NSRange::new(NSNotFound as NSUInteger, 0),
@@ -205,9 +217,10 @@ define_class!(
         #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
         fn attributed_substring(
             &self,
-            _range: NSRange,
+            range: NSRange,
             _actual: NSRangePointer,
         ) -> Option<Retained<NSAttributedString>> {
+            ime_log(format_args!("attributedSubstring {}", fmt_range(range)));
             None
         }
 
@@ -218,7 +231,8 @@ define_class!(
 
         /// 입력기 후보 창을 띄울 위치: 커서 자리 (화면 좌표).
         #[unsafe(method(firstRectForCharacterRange:actualRange:))]
-        fn first_rect(&self, _range: NSRange, _actual: NSRangePointer) -> NSRect {
+        fn first_rect(&self, range: NSRange, _actual: NSRangePointer) -> NSRect {
+            ime_log(format_args!("firstRect {}", fmt_range(range)));
             let in_window = self.convertRect_toView(self.caret_rect(), None);
             match self.window() {
                 Some(window) => window.convertRectToScreen(in_window),
@@ -228,6 +242,7 @@ define_class!(
 
         #[unsafe(method(characterIndexForPoint:))]
         fn character_index(&self, _point: NSPoint) -> NSUInteger {
+            ime_log(format_args!("characterIndexForPoint"));
             NSNotFound as NSUInteger
         }
     }
@@ -285,6 +300,26 @@ impl EditorView {
         self.update_frame_size();
         self.scrollPoint(NSPoint::new(0.0, 0.0));
         self.setNeedsDisplay(true);
+    }
+
+    /// 진단용: 커서 줄의 실제 내용과 조합 상태를 찍는다.
+    fn log_state(&self, label: &str) {
+        if !ime_log_enabled() {
+            return;
+        }
+        let iv = self.ivars();
+        let editor = iv.editor.borrow();
+        let line = editor.buffer().line_of_offset(editor.head());
+        let marked = iv
+            .marked
+            .borrow()
+            .as_ref()
+            .map(|m| (m.text.clone(), m.caret));
+        eprintln!(
+            "[ime] {label}: line {line} = {:?}, head={}, marked={marked:?}",
+            editor.buffer().line(line),
+            editor.head()
+        );
     }
 
     /// 문서를 읽기 전용으로 빌려 쓴다 (저장 등).
@@ -613,6 +648,26 @@ impl EditorView {
             NSPoint::new(x, top),
             NSSize::new(CARET_WIDTH, lh),
         ));
+    }
+}
+
+/// 진단용 입력기 로그를 켰는지 (환경 변수 `BARIM_IME_LOG`).
+fn ime_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("BARIM_IME_LOG").is_some())
+}
+
+fn ime_log(args: std::fmt::Arguments) {
+    if ime_log_enabled() {
+        eprintln!("[ime] {args}");
+    }
+}
+
+fn fmt_range(range: NSRange) -> String {
+    if range.location == NSNotFound as NSUInteger {
+        "NotFound".to_string()
+    } else {
+        format!("{},{}", range.location, range.length)
     }
 }
 
