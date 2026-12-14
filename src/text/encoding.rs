@@ -344,6 +344,8 @@ struct Cp949Stats {
     euc: usize,
     /// 첫 바이트가 A4, A5 (EUC-JP의 히라가나·가타카나, EUC-KR에서는 자모·기호).
     kana: usize,
+    /// 그중 EUC-KR 자모(A4A1–A4D3)와 겹치지 않는 것: A4D4 이후 히라가나(ま…ん), A5 가타카나.
+    sure_kana: usize,
     /// 첫 바이트가 B0–C8 (EUC-KR의 한글 음절, EUC-JP에서는 한자 일부).
     hangul: usize,
 }
@@ -354,9 +356,11 @@ impl Cp949Stats {
     }
 
     fn looks_euc_jp(&self) -> bool {
-        // 일본어 글은 가나가 많고(대개 절반 이상), 한국어 글은 음절이 자모보다 많다.
+        // 일본어 글은 가나가 많고(대개 절반 이상) ん, る 같은 A4D4 이후 가나가 거의
+        // 늘 나온다. 한국어 자모(ㅋㅋ, ㅎㅎ)는 A4D3까지라 그것만으로는 일본어로 보지 않는다.
         self.pairs > 0
             && self.euc * 10 >= self.pairs * 9
+            && self.sure_kana > 0
             && self.kana * 5 >= self.pairs
             && self.kana > self.hangul
     }
@@ -383,7 +387,12 @@ fn cp949_stats(bytes: &[u8]) -> Option<Cp949Stats> {
         if b >= 0xA1 && t >= 0xA1 {
             stats.euc += 1;
             match b {
-                0xA4 | 0xA5 => stats.kana += 1,
+                0xA4 | 0xA5 => {
+                    stats.kana += 1;
+                    if b == 0xA5 || t >= 0xD4 {
+                        stats.sure_kana += 1;
+                    }
+                }
                 0xB0..=0xC8 => stats.hangul += 1,
                 _ => {}
             }
@@ -414,14 +423,21 @@ fn looks_like_shift_jis(bytes: &[u8]) -> bool {
 pub(crate) mod tests {
     use super::*;
 
-    /// 시험용 변환기: CP949 중 "가", "한" 두 글자와 ASCII만 안다.
+    /// 시험용 변환기: CP949 중 "가", "한", "뷁"(가짜 코드) 세 글자와 ASCII만 안다.
+    /// 다른 인코딩은 모른다 (늘 실패).
     pub struct FakeCodec;
 
-    const TABLE: [(&str, &[u8]); 2] = [("가", &[0xB0, 0xA1]), ("한", &[0xC7, 0xD1])];
+    const TABLE: [(&str, &[u8]); 3] = [
+        ("가", &[0xB0, 0xA1]),
+        ("한", &[0xC7, 0xD1]),
+        ("뷁", &[0x81, 0x41]),
+    ];
 
     impl Codec for FakeCodec {
         fn decode(&self, encoding: Encoding, bytes: &[u8]) -> Option<String> {
-            assert_eq!(encoding, Encoding::Cp949);
+            if encoding != Encoding::Cp949 {
+                return None;
+            }
             let mut out = String::new();
             let mut i = 0;
             while i < bytes.len() {
@@ -438,7 +454,9 @@ pub(crate) mod tests {
         }
 
         fn encode(&self, encoding: Encoding, text: &str) -> Option<Vec<u8>> {
-            assert_eq!(encoding, Encoding::Cp949);
+            if encoding != Encoding::Cp949 {
+                return None;
+            }
             let mut out = Vec::new();
             for c in text.chars() {
                 if c.is_ascii() {
@@ -508,6 +526,11 @@ pub(crate) mod tests {
         assert_eq!(
             Encoding::detect(b"\x82\xB1\x82\xF1\x82\xC9\x82\xBF\x82\xCD"),
             Encoding::ShiftJis
+        );
+        // 자모만 있는 한국어 ("ㅋㅋㅋ ㅎㅎ"): 히라가나와 같은 영역이지만 한국어.
+        assert_eq!(
+            Encoding::detect(b"\xA4\xBB\xA4\xBB\xA4\xBB \xA4\xBE\xA4\xBE"),
+            Encoding::Cp949
         );
         // "こんにちは" (EUC-JP): 가나 영역뿐이다.
         assert_eq!(

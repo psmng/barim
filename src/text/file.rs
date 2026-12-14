@@ -24,12 +24,7 @@ pub fn load(path: &Path, forced: Option<Encoding>, codec: &dyn Codec) -> io::Res
     let (bytes, guess) = match forced.or_else(|| Encoding::detect_marked(&bytes)) {
         Some(encoding) => (bytes, encoding),
         None => match String::from_utf8(bytes) {
-            Ok(text) => {
-                return Ok(Loaded {
-                    buffer: Buffer::from_bytes(text.into_bytes()),
-                    encoding: Encoding::Utf8,
-                });
-            }
+            Ok(text) => return Ok(loaded(text, Encoding::Utf8)),
             Err(err) => {
                 let bytes = err.into_bytes();
                 let guess = Encoding::detect_legacy(&bytes);
@@ -37,22 +32,34 @@ pub fn load(path: &Path, forced: Option<Encoding>, codec: &dyn Codec) -> io::Res
             }
         },
     };
-    let (text, encoding) = match encoding::decode(bytes, guess, codec) {
-        Ok(text) => (text, guess),
+    let bytes = match encoding::decode(bytes, guess, codec) {
+        Ok(text) => return Ok(loaded(text, guess)),
         Err(_) if forced.is_some() => {
             let message = format!("{}(으)로 읽을 수 없는 바이트가 있습니다.", guess.name());
             return Err(io::Error::new(io::ErrorKind::InvalidData, message));
         }
-        Err(bytes) => {
-            let text =
-                encoding::decode(bytes, Encoding::Latin1, codec).expect("ISO 8859-1은 늘 읽힌다");
-            (text, Encoding::Latin1)
-        }
+        Err(bytes) => bytes,
     };
-    Ok(Loaded {
+    // 짐작이 틀렸으면 다른 한국어·일본어 인코딩을 차례로, 끝으로 ISO 8859-1.
+    let mut bytes = bytes;
+    for other in FALLBACKS.into_iter().filter(|&e| e != guess) {
+        match encoding::decode(bytes, other, codec) {
+            Ok(text) => return Ok(loaded(text, other)),
+            Err(back) => bytes = back,
+        }
+    }
+    let text = encoding::decode(bytes, Encoding::Latin1, codec).expect("ISO 8859-1은 늘 읽힌다");
+    Ok(loaded(text, Encoding::Latin1))
+}
+
+/// 판별한 인코딩으로 못 읽을 때 차례로 해 볼 인코딩.
+const FALLBACKS: [Encoding; 3] = [Encoding::Cp949, Encoding::ShiftJis, Encoding::EucJp];
+
+fn loaded(text: String, encoding: Encoding) -> Loaded {
+    Loaded {
         buffer: Buffer::from_bytes(text.into_bytes()),
         encoding,
-    })
+    }
 }
 
 pub use super::encoding::is_unrepresentable;
@@ -181,6 +188,23 @@ mod tests {
         assert!(is_unrepresentable(&err));
         assert_eq!(fs::read(&path).unwrap(), b"\xB0\xA1\xC7\xD1 a");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wrong_guess_falls_back_to_other_legacy_encoding() {
+        // 81 41("뷁", 확장 한글 영역)만 있으면 EUC-KR 영역이 아니라 Shift_JIS로 짐작한다.
+        // Shift_JIS로 못 읽으면 CP949로 다시 읽어야 한다.
+        let dir = temp_dir("fallback");
+        let path = dir.join("g.txt");
+        fs::write(&path, b"\x81\x41 \x81\x41").unwrap();
+        assert_eq!(
+            Encoding::detect(&fs::read(&path).unwrap()),
+            Encoding::ShiftJis
+        );
+        let loaded = load(&path, None, &FakeCodec).unwrap();
+        assert_eq!(loaded.encoding, Encoding::Cp949);
+        assert_eq!(loaded.buffer.text(), "뷁 뷁");
         fs::remove_dir_all(&dir).unwrap();
     }
 
