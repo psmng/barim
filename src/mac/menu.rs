@@ -5,6 +5,8 @@ use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
 use objc2_foundation::{NSString, ns_string};
 
+use super::recent_menu;
+
 /// 메뉴바를 만들어 앱에 붙인다.
 pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
     let bar = NSMenu::new(mtm);
@@ -24,7 +26,7 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
         ],
     );
 
-    add_submenu(
+    let file_menu = add_submenu(
         &bar,
         mtm,
         ns_string!("파일"),
@@ -37,6 +39,8 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
             Some(("다른 이름으로 저장…", sel!(saveDocumentAs:), "S")),
         ],
     );
+    // "열기…" 바로 밑에 최근 사용한 파일.
+    file_menu.insertItem_atIndex(&recent_menu::install(mtm), 2);
 
     add_submenu(
         &bar,

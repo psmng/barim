@@ -12,6 +12,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, ns_string};
 
+use super::document;
 use super::editor_view::EditorView;
 
 pub struct Ivars {
@@ -20,7 +21,6 @@ pub struct Ivars {
     replace_field: Retained<NSTextField>,
     case_box: Retained<NSButton>,
     status: Retained<NSTextField>,
-    editor: Retained<EditorView>,
 }
 
 define_class!(
@@ -50,7 +50,10 @@ define_class!(
                 return;
             };
             let replacement = self.ivars().replace_field.stringValue().to_string();
-            let (replaced, found) = self.ivars().editor.replace_next(&searcher, &replacement);
+            let Some(editor) = self.editor() else {
+                return;
+            };
+            let (replaced, found) = editor.replace_next(&searcher, &replacement);
             let message = match (replaced, found) {
                 (true, true) => "바꿨습니다",
                 (true, false) => "바꿨습니다 (더 없음)",
@@ -66,7 +69,10 @@ define_class!(
                 return;
             };
             let replacement = self.ivars().replace_field.stringValue().to_string();
-            let count = self.ivars().editor.replace_all(&searcher, &replacement);
+            let Some(editor) = self.editor() else {
+                return;
+            };
+            let count = editor.replace_all(&searcher, &replacement);
             if count == 0 {
                 self.set_status("찾을 수 없습니다");
             } else {
@@ -85,7 +91,7 @@ const BUTTON_W: f64 = 120.0;
 const ROW_H: f64 = 24.0;
 
 impl FindPanel {
-    pub fn new(mtm: MainThreadMarker, editor: &Retained<EditorView>) -> Retained<Self> {
+    pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, HEIGHT));
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
@@ -143,7 +149,6 @@ impl FindPanel {
             replace_field,
             case_box,
             status,
-            editor: editor.clone(),
         };
         let this: Retained<Self> = {
             let this = Self::alloc(mtm).set_ivars(ivars);
@@ -192,18 +197,29 @@ impl FindPanel {
         let Some(searcher) = self.searcher() else {
             return self.show();
         };
-        let found = self.ivars().editor.find(&searcher, backwards);
+        let Some(editor) = self.editor() else {
+            return;
+        };
+        let found = editor.find(&searcher, backwards);
         self.set_status(if found { "" } else { "찾을 수 없습니다" });
     }
 
     /// 선택한 글자를 찾을 말로 쓴다 (⌘E).
     pub fn use_selection(&self) {
-        let text = self.ivars().editor.selected_text();
+        let Some(editor) = self.editor() else {
+            return;
+        };
+        let text = editor.selected_text();
         if !text.is_empty() {
             self.ivars()
                 .find_field
                 .setStringValue(&NSString::from_str(&text));
         }
+    }
+
+    /// 찾고 바꿀 문서: 찾기 창 뒤에 있는 문서 창의 텍스트 뷰.
+    fn editor(&self) -> Option<Retained<EditorView>> {
+        document::current(self.mtm()).map(|doc| doc.editor().clone())
     }
 
     fn searcher(&self) -> Option<Searcher> {

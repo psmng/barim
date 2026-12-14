@@ -1,0 +1,338 @@
+//! 문서 하나 = 창 하나. 창들은 macOS 기본 탭으로 한 창에 모인다.
+//!
+//! 문서는 자기 창의 델리게이트라서 응답 체인(텍스트 뷰 → 창 → 델리게이트)으로
+//! 저장 명령을 받는다. 열린 문서 목록은 이 모듈이 들고 있다.
+
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+
+use barim::text::file;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication,
+    NSBackingStoreType, NSColor, NSModalResponseOK, NSSavePanel, NSScrollView, NSWindow,
+    NSWindowDelegate, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode,
+};
+use objc2_foundation::{
+    NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, ns_string,
+};
+
+use super::editor_view::EditorView;
+use super::line_numbers::LineNumberRuler;
+use super::recent_menu;
+
+/// 새 창의 기본 크기 (포인트 단위).
+const INITIAL_WIDTH: f64 = 900.0;
+const INITIAL_HEIGHT: f64 = 640.0;
+const UNTITLED: &str = "제목 없음";
+
+thread_local! {
+    /// 열린 문서들. 여기서 빠지면 문서와 창이 해제된다.
+    static DOCUMENTS: RefCell<Vec<Retained<Document>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub struct Ivars {
+    window: Retained<NSWindow>,
+    editor: Retained<EditorView>,
+    /// 파일 경로. 새 문서면 없음.
+    path: RefCell<Option<PathBuf>>,
+    /// 열 때 UTF-8이 아니어서 글자를 바꿔 읽었는지.
+    lossy: Cell<bool>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "BarimDocument"]
+    #[ivars = Ivars]
+    pub struct Document;
+
+    unsafe impl NSObjectProtocol for Document {}
+
+    unsafe impl NSWindowDelegate for Document {
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, _sender: &NSWindow) -> bool {
+            self.confirm_discard()
+        }
+
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _notification: &NSNotification) {
+            self.forget();
+        }
+    }
+
+    impl Document {
+        /// 파일 > 저장 (⌘S)
+        #[unsafe(method(saveDocument:))]
+        fn save_document(&self, _sender: Option<&AnyObject>) {
+            self.save(false);
+        }
+
+        /// 파일 > 다른 이름으로 저장 (⇧⌘S)
+        #[unsafe(method(saveDocumentAs:))]
+        fn save_document_as(&self, _sender: Option<&AnyObject>) {
+            self.save(true);
+        }
+    }
+);
+
+impl Document {
+    /// 빈 문서와 그 창을 만들고 목록에 넣는다. 창은 아직 보이지 않는다.
+    pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let (window, editor) = new_window(mtm);
+        let ivars = Ivars {
+            window,
+            editor,
+            path: RefCell::new(None),
+            lossy: Cell::new(false),
+        };
+        let this: Retained<Self> = {
+            let this = Self::alloc(mtm).set_ivars(ivars);
+            // SAFETY: NSObject의 기본 init 호출.
+            unsafe { msg_send![super(this), init] }
+        };
+        this.window()
+            .setDelegate(Some(ProtocolObject::from_ref(&*this)));
+        this.update_title();
+        DOCUMENTS.with_borrow_mut(|docs| docs.push(this.clone()));
+        this
+    }
+
+    pub fn window(&self) -> &NSWindow {
+        &self.ivars().window
+    }
+
+    pub fn editor(&self) -> &Retained<EditorView> {
+        &self.ivars().editor
+    }
+
+    pub fn path(&self) -> Option<PathBuf> {
+        self.ivars().path.borrow().clone()
+    }
+
+    /// 파일 없이, 고치지도 않은 빈 문서인지 (파일을 열면 이 자리를 쓴다).
+    pub fn is_blank(&self) -> bool {
+        self.ivars().path.borrow().is_none()
+            && !self.editor().is_modified()
+            && self.editor().with_editor(|e| e.buffer().is_empty())
+    }
+
+    /// 읽은 파일을 이 문서에 넣는다. `path`는 절대 경로.
+    pub fn set_loaded(&self, loaded: file::Loaded, path: PathBuf) {
+        self.editor().set_buffer(loaded.buffer);
+        self.ivars().path.replace(Some(path));
+        self.ivars().lossy.set(loaded.lossy);
+        self.update_title();
+    }
+
+    /// 창을 앞으로 가져온다. `tab_of`가 있으면 그 창의 탭으로 붙인다.
+    pub fn show(&self, tab_of: Option<&NSWindow>) {
+        let window = self.window();
+        if let Some(host) = tab_of
+            && !std::ptr::eq(host, window)
+        {
+            host.addTabbedWindow_ordered(window, NSWindowOrderingMode::Above);
+        }
+        window.makeKeyAndOrderFront(None);
+    }
+
+    fn display_name(&self) -> String {
+        match &*self.ivars().path.borrow() {
+            Some(path) => path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            ),
+            None => UNTITLED.to_string(),
+        }
+    }
+
+    /// 창 제목(탭 이름)과 수정됨 표시를 지금 문서에 맞춘다.
+    fn update_title(&self) {
+        let window = self.window();
+        match &*self.ivars().path.borrow() {
+            Some(path) => {
+                window.setTitleWithRepresentedFilename(&NSString::from_str(&path.to_string_lossy()))
+            }
+            None => {
+                window.setRepresentedFilename(ns_string!(""));
+                window.setTitle(&NSString::from_str(UNTITLED));
+            }
+        }
+        window.setDocumentEdited(self.editor().is_modified());
+    }
+
+    /// 저장한다. 경로가 없거나 `ask_path`면 저장 창을 띄운다. 저장했으면 true.
+    pub fn save(&self, ask_path: bool) -> bool {
+        let current = self.path();
+        let path = match current {
+            Some(path) if !ask_path => {
+                // 깨진 글자로 읽은 파일을 같은 자리에 저장하면 원래 바이트가 사라진다.
+                if self.ivars().lossy.get() {
+                    let detail = "UTF-8이 아닌 부분을 �로 바꿔 읽었습니다. 저장하면 그 부분의 원래 내용이 사라집니다.";
+                    let choice = alert(self.mtm(), "그래도 저장할까요?", detail, &["저장", "취소"]);
+                    if choice != NSAlertFirstButtonReturn {
+                        return false;
+                    }
+                }
+                path
+            }
+            _ => match self.ask_save_path() {
+                Some(path) => path,
+                None => return false,
+            },
+        };
+
+        let editor = self.editor();
+        if let Err(err) = editor.with_editor(|e| file::save(&path, e.buffer())) {
+            let message = format!("“{}”을(를) 저장할 수 없습니다.", path.display());
+            alert(self.mtm(), &message, &err.to_string(), &["확인"]);
+            return false;
+        }
+        editor.mark_saved();
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        recent_menu::note(&path);
+        self.ivars().path.replace(Some(path));
+        self.ivars().lossy.set(false);
+        self.update_title();
+        true
+    }
+
+    fn ask_save_path(&self) -> Option<PathBuf> {
+        let panel = NSSavePanel::savePanel(self.mtm());
+        panel.setCanCreateDirectories(true);
+        let name = match &*self.ivars().path.borrow() {
+            Some(_) => self.display_name(),
+            None => format!("{UNTITLED}.txt"),
+        };
+        panel.setNameFieldStringValue(&NSString::from_str(&name));
+        if panel.runModal() != NSModalResponseOK {
+            return None;
+        }
+        panel
+            .URL()
+            .and_then(|url| url.path())
+            .map(|p| PathBuf::from(p.to_string()))
+    }
+
+    /// 수정된 문서를 버려도 되는지 묻는다. 저장했거나 버리기로 했으면 true.
+    pub fn confirm_discard(&self) -> bool {
+        if !self.editor().is_modified() {
+            return true;
+        }
+        // 어느 문서를 묻는지 보이게 그 탭을 앞으로.
+        self.window().makeKeyAndOrderFront(None);
+        let message = format!("“{}”의 변경 사항을 저장할까요?", self.display_name());
+        let detail = "저장하지 않으면 변경 사항이 사라집니다.";
+        let choice = alert(
+            self.mtm(),
+            &message,
+            detail,
+            &["저장", "취소", "저장 안 함"],
+        );
+        if choice == NSAlertFirstButtonReturn {
+            self.save(false)
+        } else if choice == NSAlertSecondButtonReturn {
+            false
+        } else {
+            // 창을 닫은 뒤 앱 종료에서 다시 묻지 않도록 저장된 것으로 친다.
+            self.editor().mark_saved();
+            true
+        }
+    }
+
+    /// 창이 닫힐 때 목록에서 뺀다. 지금 이 문서의 메서드 안이므로 바로 해제하지
+    /// 않고, 이번 이벤트가 끝날 때 풀리도록 autorelease에 맡긴다.
+    fn forget(&self) {
+        let removed = DOCUMENTS.with_borrow_mut(|docs| {
+            let i = docs.iter().position(|d| std::ptr::eq(&**d, self))?;
+            Some(docs.remove(i))
+        });
+        if let Some(doc) = removed {
+            doc.window().setDelegate(None);
+            let _ = Retained::autorelease_ptr(doc);
+        }
+    }
+}
+
+/// 열린 문서들 (앞에서부터 연 순서).
+pub fn all() -> Vec<Retained<Document>> {
+    DOCUMENTS.with_borrow(|docs| docs.clone())
+}
+
+/// 지금 앞에 있는 문서 (찾기 창이 앞에 있어도 그 뒤의 문서 창).
+/// 앱이 아직 활성이 아니어서 주 창이 없으면 마지막으로 연 보이는 문서.
+pub fn current(mtm: MainThreadMarker) -> Option<Retained<Document>> {
+    let main = NSApplication::sharedApplication(mtm).mainWindow();
+    DOCUMENTS.with_borrow(|docs| {
+        let found = main.and_then(|main| docs.iter().find(|d| std::ptr::eq(d.window(), &*main)));
+        found
+            .or_else(|| docs.iter().rev().find(|d| d.window().isVisible()))
+            .cloned()
+    })
+}
+
+/// 이 경로를 이미 연 문서.
+pub fn with_path(path: &Path) -> Option<Retained<Document>> {
+    DOCUMENTS.with_borrow(|docs| {
+        docs.iter()
+            .find(|d| d.ivars().path.borrow().as_deref() == Some(path))
+            .cloned()
+    })
+}
+
+/// 경고창을 띄우고 누른 버튼(NSAlertFirstButtonReturn부터)을 돌려준다.
+pub fn alert(mtm: MainThreadMarker, message: &str, detail: &str, buttons: &[&str]) -> isize {
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(message));
+    alert.setInformativeText(&NSString::from_str(detail));
+    for title in buttons {
+        alert.addButtonWithTitle(&NSString::from_str(title));
+    }
+    alert.runModal()
+}
+
+fn new_window(mtm: MainThreadMarker) -> (Retained<NSWindow>, Retained<EditorView>) {
+    let rect = NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(INITIAL_WIDTH, INITIAL_HEIGHT),
+    );
+    let style = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::Miniaturizable
+        | NSWindowStyleMask::Resizable;
+
+    // SAFETY: 메인 스레드에서 표준 인자로 창을 만든다.
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            rect,
+            style,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    // 창 수명은 Document가 관리하므로 닫을 때 AppKit이 해제하지 않게 한다.
+    // SAFETY: Retained로 소유 중이라 안전하다.
+    unsafe { window.setReleasedWhenClosed(false) };
+    // 사용자 설정("문서를 열 때 탭 사용")과 관계없이 늘 탭으로 모은다.
+    window.setTabbingMode(NSWindowTabbingMode::Preferred);
+    window.setTabbingIdentifier(ns_string!("barim"));
+
+    let scroll = NSScrollView::new(mtm);
+    scroll.setHasVerticalScroller(true);
+    scroll.setHasHorizontalScroller(true);
+    scroll.setAutohidesScrollers(true);
+    // 문서가 창보다 작을 때 남는 부분도 텍스트 배경색으로 보이게 한다.
+    scroll.setDrawsBackground(true);
+    scroll.setBackgroundColor(&NSColor::textBackgroundColor());
+
+    let editor = EditorView::new(mtm);
+    scroll.setDocumentView(Some(&editor));
+    LineNumberRuler::install(mtm, &scroll, &editor);
+    window.setContentView(Some(&scroll));
+    window.makeFirstResponder(Some(&editor));
+    window.center();
+    (window, editor)
+}
