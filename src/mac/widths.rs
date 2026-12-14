@@ -2,7 +2,8 @@
 //!
 //! 코어의 가로 위치 계산([`layout`])이 화면과 맞도록, 영문 밖 글자(한글·한자 등은
 //! 대체 글꼴로 그려져 고정폭의 2칸이 아니다)는 CoreText로 실제 폭을 한 번 재서
-//! 기억해 둔다. 한글 음절·한자처럼 한 글꼴 안에서 폭이 같은 묶음은 대표 글자 하나만 잰다.
+//! 기억해 둔다. 한글 음절은 모두 같은 글꼴·같은 폭이라 '가' 하나만 잰다. 한자·가나는
+//! 글자마다 대체 글꼴이 달라 폭이 다를 수 있어(예: 11.3pt와 13.0pt) 글자마다 잰다.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -44,9 +45,6 @@ pub fn install(attributes: CFRetained<CFDictionary<CFString, CFType>>, char_widt
 fn representative(ch: char) -> char {
     match ch as u32 {
         0xAC00..=0xD7A3 => '가',
-        0x4E00..=0x9FFF => '一',
-        0x3041..=0x309F => 'あ',
-        0x30A0..=0x30FF => 'ア',
         _ => ch,
     }
 }

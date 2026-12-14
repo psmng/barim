@@ -25,10 +25,13 @@ unsafe extern "C" {
         offset: i64,
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
 }
 
 const PROT_READ: c_int = 1;
 const MAP_PRIVATE: c_int = 2;
+/// 곧 읽을 테니 미리 읽어 두라는 힌트 (macOS·Linux 모두 3).
+const MADV_WILLNEED: c_int = 3;
 
 /// 읽기 전용으로 연결한 파일 내용. 앞부분을 건너뛸 수 있다 (BOM 등).
 pub struct Mapping {
@@ -59,6 +62,10 @@ impl Mapping {
         if ptr as isize == -1 {
             return Err(io::Error::last_os_error());
         }
+        // 열자마자 줄 수를 세느라 처음부터 끝까지 읽는다. 한 쪽씩 읽어 들이면 느리므로
+        // 미리 읽기를 부탁한다 (119 MB: 189 → 111 ms). 실패해도 상관없다.
+        // SAFETY: 방금 연결한 주소와 길이.
+        unsafe { madvise(ptr, len, MADV_WILLNEED) };
         Ok(Self { ptr, len, start: 0 })
     }
 
@@ -79,6 +86,7 @@ impl Mapping {
 
         unsafe extern "C" {
             fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
+            fn chflags(path: *const c_char, flags: u32) -> c_int;
         }
         static COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -93,8 +101,12 @@ impl Mapping {
         if unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        // 복제본은 원본의 잠금(Finder "잠금", chflags uchg)까지 물려받아 지울 수 없으니 먼저 푼다.
+        // SAFETY: NUL로 끝나는 유효한 C 문자열.
+        unsafe { chflags(c_dst.as_ptr(), 0) };
         let file = File::open(&dst);
-        let _ = std::fs::remove_file(&dst);
+        // 이름을 못 지우면 연결하지 않고 보통처럼 읽게 한다.
+        std::fs::remove_file(&dst)?;
         Self::map(&file?)
     }
 }

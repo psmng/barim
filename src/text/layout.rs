@@ -5,11 +5,14 @@
 //! 한글·한자처럼 대체 글꼴로 그려지는 글자는 플랫폼이 잰 실제 폭을 쓴다
 //! ([`set_measure`]). 그래서 계산한 위치가 화면에 그린 위치와 맞는다.
 //! 실제 픽셀 위치는 플랫폼 계층이 CoreText로 구한다.
+//!
+//! 커서는 글자 묶음(앞 글자에 붙어 한 글자로 그려지는 것들, 예: 풀어 쓴 한글의
+//! ㅎ+ㅏ+ㄴ, e+결합 악센트, 이모지 이음 시퀀스) 중간에 서지 않는다 ([`Joiner`]).
 
 use std::sync::OnceLock;
 
 /// 한 칸을 나누는 단위 수. 위치는 모두 이 단위로 센다.
-pub const CELL: usize = 64;
+pub const CELL: usize = 4096;
 
 /// 탭 간격 (칸 수).
 pub const TAB_WIDTH: usize = 4;
@@ -49,64 +52,119 @@ fn is_wide(ch: char) -> bool {
         | 0x20000..=0x3FFFD) // 한자 확장 B 이후
 }
 
-/// 앞 글자에 붙어 그려져 폭이 없는 글자: 결합 부호, 풀어 쓴 한글(NFD)의
-/// 가운뎃소리·끝소리, 폭 없는 공백·이음표, 이체자 선택자.
-fn is_zero_width(ch: char) -> bool {
+/// 앞 글자에 붙어 한 글자로 그려지는 글자: 결합 부호, 풀어 쓴 한글(NFD)의
+/// 가운뎃소리·끝소리, 이음표(ZWJ/ZWNJ), 이체자 선택자, 피부색 수식자.
+fn is_extending(ch: char) -> bool {
     matches!(ch as u32,
         0x0300..=0x036F
         | 0x1160..=0x11FF
         | 0x1AB0..=0x1AFF
         | 0x1DC0..=0x1DFF
-        | 0x200B..=0x200F
-        | 0x2060..=0x2064
+        | 0x200C..=0x200D
         | 0x20D0..=0x20FF
         | 0x3099..=0x309A
         | 0xD7B0..=0xD7FF
         | 0xFE00..=0xFE0F
         | 0xFE20..=0xFE2F
-        | 0xFEFF
+        | 0x1F3FB..=0x1F3FF
+        | 0xE0020..=0xE007F
         | 0xE0100..=0xE01EF)
 }
 
+/// 혼자 서지만 폭이 없는 글자: 폭 없는 공백, 방향 표시, BOM 등.
+fn is_zero_width(ch: char) -> bool {
+    matches!(ch as u32, 0x200B | 0x200E..=0x200F | 0x2060..=0x2064 | 0xFEFF)
+}
+
+fn is_regional_indicator(ch: char) -> bool {
+    matches!(ch as u32, 0x1F1E6..=0x1F1FF)
+}
+
+/// 글자를 차례로 받아 앞 글자에 붙는지(같은 글자 묶음인지) 알려 준다.
+/// 유니코드 글자 묶음 규칙을 편집기에 필요한 만큼만 줄인 것이다.
+#[derive(Default, Clone, Copy)]
+pub struct Joiner {
+    prev: Option<char>,
+    /// 국기(지역 표시 글자 두 개) 짝의 첫 글자 다음인지.
+    flag_open: bool,
+}
+
+impl Joiner {
+    /// `ch`가 바로 앞 글자에 붙으면 true.
+    pub fn joins(&mut self, ch: char) -> bool {
+        let joins = self.prev.is_some()
+            && (is_extending(ch)
+                || self.prev == Some('\u{200D}')
+                || (self.flag_open && is_regional_indicator(ch)));
+        self.flag_open = is_regional_indicator(ch) && !(joins && self.flag_open);
+        self.prev = Some(ch);
+        joins
+    }
+}
+
 /// 글자 폭(단위). `position`은 줄 안 현재 위치로, 탭이 다음 탭 자리까지 가는 데 쓴다.
+/// 앞 글자에 붙는 글자는 묶음의 첫 글자 폭에 들어 있다고 보고 [`clusters`]가 0으로 센다.
 pub fn char_width(ch: char, position: usize) -> usize {
     match ch {
         '\t' => TAB_WIDTH * CELL - position % (TAB_WIDTH * CELL),
         c if c.is_ascii() => CELL,
-        c if is_zero_width(c) => 0,
+        c if is_extending(c) || is_zero_width(c) => 0,
         c => MEASURE
             .get()
             .map_or_else(|| estimated_width(c), |measure| measure(c)),
     }
 }
 
-/// 줄 안의 바이트 위치 `byte`의 가로 위치(단위).
+/// 줄의 글자 묶음들: (시작 바이트, 끝 바이트, 시작 가로 위치, 폭).
+pub fn clusters(line: &str) -> impl Iterator<Item = (usize, usize, usize, usize)> + '_ {
+    let mut chars = line.char_indices().peekable();
+    let mut joiner = Joiner::default();
+    let mut position = 0;
+    std::iter::from_fn(move || {
+        let (start, first) = chars.next()?;
+        joiner.joins(first);
+        let mut end = start + first.len_utf8();
+        while let Some(&(i, ch)) = chars.peek() {
+            // 붙지 않으면 이 글자는 다음 묶음의 첫 글자라 상태를 바꾸지 않는다.
+            let mut next = joiner;
+            if !next.joins(ch) {
+                break;
+            }
+            joiner = next;
+            chars.next();
+            end = i + ch.len_utf8();
+        }
+        let width = char_width(first, position);
+        let at = position;
+        position += width;
+        Some((start, end, at, width))
+    })
+}
+
+/// 줄 안의 바이트 위치 `byte`의 가로 위치(단위). 묶음 중간이면 그 묶음의 앞.
 pub fn position_at(line: &str, byte: usize) -> usize {
     let mut position = 0;
-    for (i, ch) in line.char_indices() {
-        if i >= byte {
-            break;
+    for (_, end, at, width) in clusters(line) {
+        if end > byte {
+            return at;
         }
-        position += char_width(ch, position);
+        position = at + width;
     }
     position
 }
 
-/// 가로 위치 `target`(단위)에 가장 가까운 글자 경계의 바이트 위치.
+/// 가로 위치 `target`(단위)에 가장 가까운 글자 묶음 경계의 바이트 위치.
 /// 글자 중간이면 가까운 쪽으로, 줄 끝을 넘으면 줄 끝.
 pub fn byte_at_position(line: &str, target: usize) -> usize {
-    let mut current = 0;
-    for (i, ch) in line.char_indices() {
-        let width = char_width(ch, current);
-        if current + width > target {
+    for (start, end, at, width) in clusters(line) {
+        if at + width > target {
             // 글자의 왼쪽 절반이면 앞, 오른쪽 절반이면 뒤.
-            return if target - current < width.div_ceil(2) {
-                i
+            return if target - at < width.div_ceil(2) {
+                start
             } else {
-                i + ch.len_utf8()
+                end
             };
         }
-        current += width;
     }
     line.len()
 }
@@ -213,6 +271,32 @@ mod tests {
         assert_eq!(position_at("e\u{301}x", 3), C);
         // 폭 없는 글자 사이는 가까운 쪽 경계로.
         assert_eq!(byte_at_position(nfd, 2 * C), nfd.len() - 1);
+    }
+
+    #[test]
+    fn clusters_join_marks_emoji_sequences_and_flags() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let text =
+            format!("e\u{301}{family}\u{1F44D}\u{1F3FD}\u{1F1F0}\u{1F1F7}\u{1F1EF}\u{200B}x");
+        let ranges: Vec<_> = clusters(&text).map(|(s, e, ..)| s..e).collect();
+        let f = family.len();
+        assert_eq!(
+            ranges,
+            [
+                0..3,
+                3..3 + f,
+                3 + f..11 + f,
+                11 + f..19 + f,
+                19 + f..23 + f,
+                23 + f..26 + f,
+                26 + f..27 + f
+            ]
+        );
+        // 이음 시퀀스는 첫 글자 폭 하나만, 폭 없는 공백은 0.
+        assert_eq!(position_at(&text, 3 + f), 3 * C); // é 한 칸 + 가족 그림 두 칸
+        assert_eq!(position_at(&text, 26 + f) - position_at(&text, 23 + f), 0);
+        // 묶음 안을 가리키는 바이트는 묶음 앞의 위치.
+        assert_eq!(position_at(&text, 1), 0);
     }
 
     #[test]

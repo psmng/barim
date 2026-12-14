@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use super::Buffer;
 use super::history::{self, Change, Cursors, Edit, History, Kind, Replacement};
-use super::layout::{byte_at_position, position_at};
+use super::layout::{byte_at_position, clusters, position_at};
 use super::search::Searcher;
 
 /// 커서 이동 종류.
@@ -79,6 +79,9 @@ pub struct Editor {
 }
 
 /// `\r\n`, `\r`, `\n`을 모두 `newline`으로 바꾼다.
+/// 좌우 이동에서 글자 묶음을 찾을 때 커서 앞뒤로 보는 바이트 수.
+const CLUSTER_WINDOW: usize = 256;
+
 fn normalize_newlines(text: &str, newline: &str) -> String {
     if !text.contains('\r') && newline == "\n" {
         return text.to_string();
@@ -581,6 +584,36 @@ impl Editor {
         next
     }
 
+    /// 앞쪽 글자 묶음 경계 (←, Backspace). 풀어 쓴 한글·결합 문자·이모지 이음
+    /// 시퀀스 중간에 서지 않는다. 줄 맨 앞이면 이전 줄로.
+    fn prev_cluster(&self, offset: usize) -> usize {
+        let (_, byte) = self.line_and_byte(offset);
+        if byte == 0 {
+            return self.prev_char(offset);
+        }
+        // 묶음은 짧으니 커서 앞 일부만 본다 (한 줄이 수백 MB여도 빠르게).
+        let from = self.clamp_to_boundary(offset.saturating_sub(CLUSTER_WINDOW).max(offset - byte));
+        let text = self.buffer.slice(from..offset);
+        from + clusters(&text).last().map_or(0, |(start, ..)| start)
+    }
+
+    /// 뒤쪽 글자 묶음 경계 (→, Delete). 줄 끝이면 다음 줄로.
+    fn next_cluster(&self, offset: usize) -> usize {
+        let line_end = self
+            .buffer
+            .line_range(self.buffer.line_of_offset(offset))
+            .end;
+        if offset >= line_end {
+            return self.next_char(offset);
+        }
+        let to = self.clamp_to_boundary((offset + CLUSTER_WINDOW).min(line_end));
+        let text = self.buffer.slice(offset..to);
+        offset
+            + clusters(&text)
+                .next()
+                .map_or(text.len(), |(_, end, ..)| end)
+    }
+
     /// 줄 번호와 그 줄 안의 바이트 위치.
     fn line_and_byte(&self, offset: usize) -> (usize, usize) {
         let line = self.buffer.line_of_offset(offset);
@@ -607,8 +640,8 @@ impl Editor {
         }
         let head = sel.head;
         let target = match motion {
-            Motion::Left => self.prev_char(head),
-            Motion::Right => self.next_char(head),
+            Motion::Left => self.prev_cluster(head),
+            Motion::Right => self.next_cluster(head),
             Motion::Up => return self.vertical(sel, -1, extend),
             Motion::Down => return self.vertical(sel, 1, extend),
             Motion::LinesUp(n) => return self.vertical(sel, -(n as isize), extend),
@@ -942,6 +975,63 @@ mod tests {
         assert_eq!(e.head(), 8);
         e.move_cursor(Motion::Left, false);
         assert_eq!(e.head(), 4);
+    }
+
+    #[test]
+    fn left_right_and_delete_step_whole_clusters() {
+        // 풀어 쓴(NFD) "한글", e + 결합 악센트, 가족 이모지(ZWJ), 국기 둘.
+        let nfd = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}";
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let flags = "\u{1F1F0}\u{1F1F7}\u{1F1EF}\u{1F1F5}";
+        let text = format!("{nfd}e\u{301}{family}{flags}");
+        let mut e = editor(&text);
+        let mut stops = vec![0];
+        for _ in 0..8 {
+            e.move_cursor(Motion::Right, false);
+            stops.push(e.head());
+        }
+        let b = |s: &str| s.len();
+        let expected = [
+            0,
+            9,
+            18,
+            21,
+            21 + b(family),
+            29 + b(family),
+            37 + b(family),
+            37 + b(family),
+            37 + b(family),
+        ];
+        assert_eq!(stops, expected);
+        for &want in expected[..6].iter().rev() {
+            e.move_cursor(Motion::Left, false);
+            assert_eq!(e.head(), want);
+        }
+        // Backspace와 Delete도 묶음째 지운다.
+        e.move_cursor(Motion::DocEnd, false);
+        e.delete_backward();
+        assert_eq!(
+            e.buffer().text(),
+            format!("{nfd}e\u{301}{family}\u{1F1F0}\u{1F1F7}")
+        );
+        e.move_cursor(Motion::DocStart, false);
+        e.delete_forward();
+        assert!(e.buffer().text().starts_with("\u{1100}\u{1173}\u{11AF}e"));
+    }
+
+    #[test]
+    fn box_on_decomposed_hangul_keeps_syllables_whole() {
+        // 풀어 쓴 "한글파일"에서 둘째 글자만 박스로 지우면 "한파일".
+        let nfd = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}\u{1111}\u{1161}\u{110B}\u{1175}\u{11AF}";
+        let mut e = editor(&format!("{nfd}\n{nfd}"));
+        e.select_box((0, 2 * CELL), (1, 4 * CELL));
+        e.delete_backward();
+        let left = "\u{1112}\u{1161}\u{11AB}\u{1111}\u{1161}\u{110B}\u{1175}\u{11AF}";
+        assert_eq!(e.buffer().text(), format!("{left}\n{left}"));
+        // 묶음 중간을 가리키는 위치도 경계로 맞춘다.
+        e.select_box((0, 2 * CELL + 1), (1, 2 * CELL + 1));
+        assert!(e.selections().iter().all(|s| s.head == s.anchor));
+        assert_eq!(e.selections()[0].head, 9);
     }
 
     #[test]
