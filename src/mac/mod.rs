@@ -8,5 +8,6 @@ mod find_panel;
 mod line_numbers;
 mod menu;
 mod recent_menu;
+mod widths;
 
 pub use app::run;

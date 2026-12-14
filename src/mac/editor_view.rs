@@ -12,7 +12,7 @@
 use std::cell::{Cell, RefCell};
 
 use barim::text::highlight::{Highlighter, Kind, Span, Syntax};
-use barim::text::layout::{DisplayLine, MAX_DRAW_CHARS, column_at};
+use barim::text::layout::{CELL, DisplayLine, MAX_DRAW_CHARS, TAB_WIDTH, position_at};
 use barim::text::search::Searcher;
 use barim::text::{Buffer, Editor, Motion, Selection};
 use objc2::rc::Retained;
@@ -28,9 +28,12 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{CGColor, CGContext};
 use objc2_core_text::{
-    CTFont, CTFontUIFontType, CTLine, kCTFontAttributeName, kCTForegroundColorAttributeName,
-    kCTForegroundColorFromContextAttributeName,
+    CTFont, CTFontUIFontType, CTLine, CTParagraphStyle, kCTFontAttributeName,
+    kCTForegroundColorAttributeName, kCTForegroundColorFromContextAttributeName,
+    kCTParagraphStyleAttributeName,
 };
+
+use super::widths;
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSObjectProtocol, NSPoint,
     NSRange, NSRangePointer, NSRect, NSSize, NSString, NSUInteger,
@@ -62,6 +65,8 @@ pub struct Ivars {
     attributes: CFRetained<CFDictionary<CFString, CFType>>,
     /// 칠한 줄을 만들 때 쓰는 글꼴 (색은 구간마다 따로 준다).
     font: CFRetained<CTFont>,
+    /// 탭 자리 (TAB_WIDTH칸 간격).
+    tabs: CFRetained<CTParagraphStyle>,
     /// 구문 강조. 언어를 모르거나 파일이 너무 크면 없다.
     highlighter: RefCell<Option<Highlighter>>,
     line_height: f64,
@@ -128,7 +133,7 @@ define_class!(
             self.ivars().ignore_drag.set(false);
             // ⌥-클릭/드래그: 박스(열) 선택.
             if flags.contains(NSEventModifierFlags::Option) && clicks == 1 {
-                let at = self.column_at_event(event);
+                let at = self.position_at_event(event);
                 self.ivars().box_anchor.set(Some(at));
                 return self.change(false, |e| e.select_box(at, at));
             }
@@ -155,7 +160,7 @@ define_class!(
             }
             self.autoscroll(event);
             if let Some(anchor) = self.ivars().box_anchor.get() {
-                let at = self.column_at_event(event);
+                let at = self.position_at_event(event);
                 return self.change(false, |e| e.select_box(anchor, at));
             }
             let offset = self.offset_at_event(event);
@@ -356,7 +361,7 @@ impl EditorView {
                 kCTForegroundColorFromContextAttributeName,
             )
         };
-        let attributes = CFDictionary::<CFString, CFType>::from_slices(
+        let plain = CFDictionary::<CFString, CFType>::from_slices(
             &[font_key, color_key],
             &[font.as_ref(), CFBoolean::new(true).as_ref()],
         );
@@ -364,13 +369,22 @@ impl EditorView {
         // SAFETY: 유효한 글꼴의 측정값을 읽는다.
         let (ascent, descent, leading) = unsafe { (font.ascent(), font.descent(), font.leading()) };
         let line_height = (ascent + descent + leading).ceil();
-        let char_width = measure_width("0000000000", &attributes) / 10.0;
+        let char_width = measure_width("0000000000", &plain) / 10.0;
+        let tabs = widths::tab_style(char_width * TAB_WIDTH as f64);
+        // SAFETY: CoreText가 정의한 상수 키를 읽기만 한다.
+        let tabs_key = unsafe { kCTParagraphStyleAttributeName };
+        let attributes = CFDictionary::<CFString, CFType>::from_slices(
+            &[font_key, color_key, tabs_key],
+            &[font.as_ref(), CFBoolean::new(true).as_ref(), tabs.as_ref()],
+        );
+        widths::install(attributes.clone(), char_width);
 
         let ivars = Ivars {
             editor: RefCell::new(Editor::new(Buffer::new())),
             marked: RefCell::new(None),
             attributes,
             font,
+            tabs,
             highlighter: RefCell::new(None),
             line_height,
             ascent,
@@ -771,11 +785,12 @@ impl EditorView {
     /// 편집한 줄이 지금까지보다 넓으면 가로 스크롤 폭을 늘린다.
     fn grow_width_for_caret_line(&self) {
         let iv = self.ivars();
-        let columns = {
+        let units = {
             let editor = iv.editor.borrow();
             let buffer = editor.buffer();
-            let width_of =
-                |offset: usize| column_at(&buffer.line(buffer.line_of_offset(offset)), usize::MAX);
+            let width_of = |offset: usize| {
+                position_at(&buffer.line(buffer.line_of_offset(offset)), usize::MAX)
+            };
             // 커서가 아주 많으면(수십만 줄 박스 등) 앞쪽 일부와 주 커서만 본다.
             editor
                 .selections()
@@ -784,7 +799,9 @@ impl EditorView {
                 .map(|s| width_of(s.head))
                 .fold(width_of(editor.head()), usize::max)
         };
-        let width = (columns.min(MAX_DRAW_CHARS) as f64 * iv.char_width + 2.0 * PAD_X).ceil();
+        let width = (units.min(MAX_DRAW_CHARS * CELL) as f64 / CELL as f64 * iv.char_width
+            + 2.0 * PAD_X)
+            .ceil();
         if width > iv.content_width.get() {
             iv.content_width.set(width);
         }
@@ -901,25 +918,15 @@ impl EditorView {
         iv.editor.borrow().buffer().line_start(line) + byte
     }
 
-    /// 마우스 위치의 (줄, 칸). 박스 선택용이라 줄 끝을 넘어간 빈 곳도 칸으로 센다.
-    fn column_at_event(&self, event: &NSEvent) -> (usize, usize) {
+    /// 마우스 위치의 (줄, 가로 위치). 박스 선택용이라 줄 끝을 넘어간 빈 곳도 센다.
+    /// 가로 위치는 글자 폭 계산과 같은 단위라 화면에서 본 자리와 맞는다.
+    fn position_at_event(&self, event: &NSEvent) -> (usize, usize) {
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
         let iv = self.ivars();
         let count = iv.editor.borrow().buffer().line_count();
         let line = (((point.y - PAD_Y) / iv.line_height).floor().max(0.0) as usize).min(count - 1);
-        let text = iv.editor.borrow().buffer().line(line);
-        let text = text.strip_suffix('\r').unwrap_or(&text);
-        let (display, ct_line) = self.layout_line(line);
         let x = (point.x - PAD_X).max(0.0);
-        let end_x = x_at(&ct_line, display.utf16_at(text.len()));
-        if x > end_x {
-            let beyond = ((x - end_x) / iv.char_width).round() as usize;
-            return (line, column_at(text, usize::MAX) + beyond);
-        }
-        // SAFETY: 유효한 줄.
-        let index = unsafe { ct_line.string_index_for_position(CGPoint::new(x, 0.0)) };
-        let byte = display.byte_at_utf16(index.max(0) as usize).min(text.len());
-        (line, column_at(text, byte))
+        (line, (x / iv.char_width * CELL as f64).round() as usize)
     }
 
     // ── 그리기 ────────────────────────────────────────────
@@ -1015,9 +1022,9 @@ impl EditorView {
             // 글자. 칠할 구간이 없으면 속성의 "컨텍스트 색 사용"으로 여기서 정한 색을 따른다.
             if !display.text.is_empty() {
                 let colored = match (&palette, spans.get(line - first)) {
-                    (Some(p), Some(line_spans)) if !line_spans.is_empty() => {
-                        Some(make_colored_line(&display, line_spans, &iv.font, p))
-                    }
+                    (Some(p), Some(line_spans)) if !line_spans.is_empty() => Some(
+                        make_colored_line(&display, line_spans, &iv.font, &iv.tabs, p),
+                    ),
                     _ => None,
                 };
                 NSColor::textColor().set();
@@ -1160,13 +1167,20 @@ fn make_colored_line(
     display: &DisplayLine,
     spans: &[Span],
     font: &CTFont,
+    tabs: &CTParagraphStyle,
     palette: &Palette,
 ) -> CFRetained<CTLine> {
     // SAFETY: CoreText가 정의한 상수 키를 읽기만 한다.
-    let (font_key, color_key) = unsafe { (kCTFontAttributeName, kCTForegroundColorAttributeName) };
+    let (font_key, color_key, tabs_key) = unsafe {
+        (
+            kCTFontAttributeName,
+            kCTForegroundColorAttributeName,
+            kCTParagraphStyleAttributeName,
+        )
+    };
     let base = CFDictionary::<CFString, CFType>::from_slices(
-        &[font_key, color_key],
-        &[font.as_ref(), palette.text.as_ref()],
+        &[font_key, color_key, tabs_key],
+        &[font.as_ref(), palette.text.as_ref(), tabs.as_ref()],
     );
     let s = CFString::from_str(&display.text);
     let total = display.text.encode_utf16().count();
@@ -1208,7 +1222,7 @@ fn make_line(text: &str, attributes: &CFDictionary<CFString, CFType>) -> CFRetai
     }
 }
 
-fn measure_width(text: &str, attributes: &CFDictionary<CFString, CFType>) -> f64 {
+pub(super) fn measure_width(text: &str, attributes: &CFDictionary<CFString, CFType>) -> f64 {
     let line = make_line(text, attributes);
     // SAFETY: 유효한 줄. 상승/하강 값은 필요 없으므로 null을 넘긴다.
     unsafe {

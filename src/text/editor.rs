@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use super::Buffer;
 use super::history::{self, Change, Cursors, Edit, History, Kind, Replacement};
-use super::layout::{byte_at_column, column_at};
+use super::layout::{byte_at_position, position_at};
 use super::search::Searcher;
 
 /// 커서 이동 종류.
@@ -39,7 +39,8 @@ pub struct Selection {
     pub anchor: usize,
     /// 커서 위치 (움직이는 끝).
     pub head: usize,
-    /// 위·아래로 움직일 때 유지할 칸. 좌우 이동이나 입력을 하면 잊는다.
+    /// 위·아래로 움직일 때 유지할 가로 위치 ([`layout`](super::layout) 단위).
+    /// 좌우 이동이나 입력을 하면 잊는다.
     goal: Option<usize>,
 }
 
@@ -402,8 +403,9 @@ impl Editor {
         true
     }
 
-    /// 박스(열) 선택: (줄, 칸) `anchor`에서 `head`까지, 줄마다 두 칸 사이를 선택한다.
-    /// 칸이 줄 끝을 넘으면 줄 끝까지. 두 칸이 같으면 줄마다 커서만 둔다.
+    /// 박스(열) 선택: (줄, 가로 위치) `anchor`에서 `head`까지, 줄마다 두 위치 사이를
+    /// 선택한다. 위치는 [`layout`](super::layout) 단위이고, 줄 끝을 넘으면 줄 끝까지.
+    /// 두 위치가 같으면 줄마다 커서만 둔다.
     pub fn select_box(&mut self, anchor: (usize, usize), head: (usize, usize)) {
         let last = self.buffer.line_count() - 1;
         let (from, to) = (anchor.0.min(last), head.0.min(last));
@@ -412,8 +414,8 @@ impl Editor {
             .for_each_line(from.min(to)..from.max(to) + 1, |start, text| {
                 let text = text.strip_suffix('\r').unwrap_or(text);
                 sels.push(Selection {
-                    anchor: start + byte_at_column(text, anchor.1),
-                    head: start + byte_at_column(text, head.1),
+                    anchor: start + byte_at_position(text, anchor.1),
+                    head: start + byte_at_position(text, head.1),
                     goal: Some(head.1),
                 });
             });
@@ -421,7 +423,7 @@ impl Editor {
         self.primary = if to >= from { self.sels.len() - 1 } else { 0 };
     }
 
-    /// 주 커서 위(`delta` < 0)나 아래 줄의 같은 칸에 커서를 하나 더 둔다.
+    /// 주 커서 위(`delta` < 0)나 아래 줄의 같은 가로 위치에 커서를 하나 더 둔다.
     /// 새 커서가 주 커서가 되므로 거듭 누르면 계속 늘어난다.
     pub fn add_cursor_vertically(&mut self, delta: isize) {
         let sel = self.sels[self.primary];
@@ -434,10 +436,10 @@ impl Editor {
         };
         let goal = sel
             .goal
-            .unwrap_or_else(|| column_at(&self.buffer.line(line), byte));
+            .unwrap_or_else(|| position_at(&self.buffer.line(line), byte));
         let start = self.buffer.line_start(target);
         let text = self.buffer.line(target);
-        let at = start + byte_at_column(text.strip_suffix('\r').unwrap_or(&text), goal);
+        let at = start + byte_at_position(text.strip_suffix('\r').unwrap_or(&text), goal);
         self.sels[self.primary].goal = Some(goal);
         self.sels.push(Selection {
             anchor: at,
@@ -629,7 +631,7 @@ impl Editor {
     fn vertical(&self, sel: Selection, delta: isize, extend: bool) -> Selection {
         let (line, byte) = self.line_and_byte(sel.head);
         let text = self.buffer.line(line);
-        let goal = sel.goal.unwrap_or_else(|| column_at(&text, byte));
+        let goal = sel.goal.unwrap_or_else(|| position_at(&text, byte));
         let last = self.buffer.line_count() - 1;
         let target_line = line.saturating_add_signed(delta).min(last);
         let target = if delta < 0 && line == 0 {
@@ -640,7 +642,7 @@ impl Editor {
             let start = self.buffer.line_start(target_line);
             let target_text = self.buffer.line(target_line);
             let target_text = target_text.strip_suffix('\r').unwrap_or(&target_text);
-            start + byte_at_column(target_text, goal)
+            start + byte_at_position(target_text, goal)
         };
         Selection {
             anchor: if extend { sel.anchor } else { target },
@@ -905,6 +907,7 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text::layout::CELL;
 
     fn editor(text: &str) -> Editor {
         Editor::new(Buffer::from_bytes(text.as_bytes().to_vec()))
@@ -1387,7 +1390,7 @@ mod tests {
     fn box_selection_copy_delete_and_paste_back() {
         let mut e = editor("abcd\nef\r\nghij");
         // CRLF 문서지만 둘째 줄 끝 \r은 칸에 넣지 않는다.
-        e.select_box((0, 1), (2, 3));
+        e.select_box((0, CELL), (2, 3 * CELL));
         let ranges: Vec<_> = e.selections().iter().map(|s| s.range()).collect();
         assert_eq!(ranges, [1..3, 6..7, 10..12]);
         assert_eq!(e.head(), 12);
@@ -1406,7 +1409,7 @@ mod tests {
         let original = "apple\nbanana\nab\n\ncherry";
         for key in ["backspace", "delete", "cut"] {
             let mut e = editor(original);
-            e.select_box((0, 1), (4, 5));
+            e.select_box((0, CELL), (4, 5 * CELL));
             let copied = e.selected_text();
             assert_eq!(copied, "pple\nanan\nb\n\nherr");
             match key {
@@ -1420,7 +1423,7 @@ mod tests {
         }
         // 마지막 줄이 짧아 복사한 글이 줄바꿈으로 끝나는 경우.
         let mut e = editor("apple\nbanana\na");
-        e.select_box((0, 1), (2, 5));
+        e.select_box((0, CELL), (2, 5 * CELL));
         let copied = e.selected_text();
         assert_eq!(copied, "pple\nanan\n");
         e.paste("");
@@ -1432,7 +1435,7 @@ mod tests {
     fn zero_width_box_types_on_every_line() {
         let mut e = editor("a\tb\nxy\n\n한글z");
         // 2칸: 탭(1~4칸) 안이면 가까운 쪽인 탭 앞, "xy" 끝, 빈 줄, "한" 뒤
-        e.select_box((0, 2), (3, 2));
+        e.select_box((0, 2 * CELL), (3, 2 * CELL));
         assert_eq!(e.selections().len(), 4);
         e.insert("|");
         assert_eq!(e.buffer().text(), "a|\tb\nxy|\n|\n한|글z");
@@ -1542,7 +1545,7 @@ mod tests {
                 3 => {
                     e.add_cursor(rand(len + 1));
                 }
-                4 => e.select_box((rand(lines), rand(6)), (rand(lines), rand(6))),
+                4 => e.select_box((rand(lines), rand(6) * CELL), (rand(lines), rand(6) * CELL)),
                 5 => e.paste(["1\n2", "q", "a\nb\nc\n"][rand(3)]),
                 6 => e.delete_word_backward(),
                 7 => e.add_cursor_vertically(if rand(2) == 0 { -1 } else { 1 }),
