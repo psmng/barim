@@ -13,6 +13,9 @@ pub struct LineIndex {
     checkpoints: Vec<usize>,
     /// 지금까지 본 줄바꿈 개수.
     count: usize,
+    /// 지금까지 끝난 줄 중 가장 긴 줄의 바이트 길이, 마지막 줄이 시작한 위치.
+    longest: usize,
+    last_line_start: usize,
 }
 
 impl LineIndex {
@@ -27,13 +30,21 @@ impl LineIndex {
         let before = self.count;
         for (i, &b) in bytes.iter().enumerate() {
             if b == b'\n' {
+                let pos = base + i;
                 if self.count.is_multiple_of(STRIDE) {
-                    self.checkpoints.push(base + i);
+                    self.checkpoints.push(pos);
                 }
                 self.count += 1;
+                self.longest = self.longest.max(pos - self.last_line_start);
+                self.last_line_start = pos + 1;
             }
         }
         self.count - before
+    }
+
+    /// 가장 긴 줄의 바이트 길이 (`\n` 제외). `len`은 버퍼 전체 길이.
+    pub fn longest_line(&self, len: usize) -> usize {
+        self.longest.max(len - self.last_line_start)
     }
 
     /// `buf[..offset]` 안의 줄바꿈 개수.
@@ -91,5 +102,13 @@ mod tests {
         for offset in 0..=text.len() {
             assert_eq!(index.rank(&text, offset), count_newlines(&text[..offset]));
         }
+        assert_eq!(index.longest_line(text.len()), 6);
+    }
+
+    #[test]
+    fn longest_line_counts_last_line_without_newline() {
+        let text = b"ab\nabcdef";
+        assert_eq!(LineIndex::new(text).longest_line(text.len()), 6);
+        assert_eq!(LineIndex::new(b"").longest_line(0), 0);
     }
 }

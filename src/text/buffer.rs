@@ -86,6 +86,12 @@ impl Buffer {
         self.len == 0
     }
 
+    /// 원본 파일에서 가장 긴 줄의 바이트 길이. 파일을 열 때 줄 색인과 함께
+    /// 구해 두므로 공짜다. 편집으로 늘어난 줄은 반영하지 않는 어림값.
+    pub fn longest_original_line(&self) -> usize {
+        self.original_lines.longest_line(self.original.len())
+    }
+
     /// 줄 수. 빈 문서도 1줄이고, 마지막 `\n` 뒤에도 빈 줄이 하나 있다.
     pub fn line_count(&self) -> usize {
         self.newlines + 1

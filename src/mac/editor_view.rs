@@ -109,7 +109,8 @@ impl EditorView {
 
     /// 보여 줄 문서를 바꾸고 뷰 크기를 문서에 맞춘다.
     pub fn set_buffer(&self, buffer: Buffer) {
-        let longest = longest_line_columns(&buffer).min(MAX_DRAW_CHARS);
+        // 바이트 길이로 어림하므로 한글 줄은 실제보다 넓게 잡힌다 (스크롤 여유가 조금 남을 뿐).
+        let longest = buffer.longest_original_line().min(MAX_DRAW_CHARS);
         let iv = self.ivars();
         let size = NSSize::new(
             (longest as f64 * iv.char_width + 2.0 * PAD_X).ceil(),
@@ -211,24 +212,4 @@ fn expand_for_display(line: &str, out: &mut String) {
 /// 고정폭 글꼴에서 글자가 차지하는 칸 수 (한글·한자·전각은 2칸으로 어림).
 fn display_columns(ch: char) -> usize {
     if (ch as u32) < 0x1100 { 1 } else { 2 }
-}
-
-/// 가로 스크롤 너비를 정하려고 가장 긴 줄의 칸 수를 어림한다.
-/// 문서를 한 번 훑는다. 바이트 길이로 세므로 한글은 실제보다 넓게 잡힌다.
-fn longest_line_columns(buffer: &Buffer) -> usize {
-    let mut longest = 0;
-    let mut current = 0;
-    for chunk in buffer.chunks() {
-        for &b in chunk {
-            if b == b'\n' {
-                longest = longest.max(current);
-                current = 0;
-            } else if b == b'\t' {
-                current += TAB_WIDTH;
-            } else {
-                current += 1;
-            }
-        }
-    }
-    longest.max(current)
 }
