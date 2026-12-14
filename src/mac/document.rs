@@ -153,7 +153,9 @@ impl Document {
         let window = self.window();
         match &*self.ivars().path.borrow() {
             Some(path) => {
-                window.setTitleWithRepresentedFilename(&NSString::from_str(&path.to_string_lossy()))
+                // setTitleWithRepresentedFilename은 탭 이름에 폴더 경로까지 붙인다.
+                window.setTitle(&NSString::from_str(&self.display_name()));
+                window.setRepresentedFilename(&NSString::from_str(&path.to_string_lossy()));
             }
             None => {
                 window.setRepresentedFilename(ns_string!(""));
@@ -236,8 +238,9 @@ impl Document {
         } else if choice == NSAlertSecondButtonReturn {
             false
         } else {
-            // 창을 닫은 뒤 앱 종료에서 다시 묻지 않도록 저장된 것으로 친다.
-            self.editor().mark_saved();
+            // 저장된 것으로 표시하지 않는다. ⌘Q 중간에 다른 탭에서 취소하면
+            // 이 문서는 남으므로, 나중에 닫을 때 다시 물어야 한다.
+            // (닫힌 문서는 목록에서 빠지므로 종료할 때 두 번 묻지 않는다.)
             true
         }
     }

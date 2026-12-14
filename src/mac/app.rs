@@ -205,6 +205,7 @@ impl AppDelegate {
         let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if let Some(doc) = document::with_path(&absolute) {
             doc.show(None);
+            recent_menu::note(&absolute);
             return;
         }
 
