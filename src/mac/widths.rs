@@ -19,7 +19,10 @@ use super::editor_view::measure_width;
 struct Measurer {
     attributes: CFRetained<CFDictionary<CFString, CFType>>,
     char_width: f64,
-    cache: HashMap<String, usize>,
+    /// 글자 하나짜리는 문자열 대신 글자로 찾는다 (더 빠름).
+    chars: HashMap<char, usize>,
+    /// 이모지 표시가 붙은 묶음 등 여러 글자.
+    clusters: HashMap<String, usize>,
 }
 
 thread_local! {
@@ -34,7 +37,8 @@ pub fn install(attributes: CFRetained<CFDictionary<CFString, CFType>>, char_widt
             *m = Some(Measurer {
                 attributes,
                 char_width,
-                cache: HashMap::new(),
+                chars: HashMap::new(),
+                clusters: HashMap::new(),
             });
         }
     });
@@ -43,32 +47,45 @@ pub fn install(attributes: CFRetained<CFDictionary<CFString, CFType>>, char_widt
 
 /// 글자(묶음) 폭(단위). 메인 스레드에서만 잰다. 다른 스레드나 켜기 전에는 어림값.
 fn measure(text: &str) -> usize {
-    // 한글 음절은 모두 같은 폭이라 하나만 잰다.
-    let key = match text.chars().next() {
-        Some(c @ '가'..='힣') if text.len() == c.len_utf8() => "가",
-        _ => text,
+    let mut it = text.chars();
+    let single = match (it.next(), it.next()) {
+        // 한글 음절은 모두 같은 폭이라 하나만 잰다.
+        (Some('가'..='힣'), None) => Some('가'),
+        (Some(c), None) => Some(c),
+        _ => None,
     };
-    let estimate = || text.chars().next().map_or(0, layout::estimated_width);
     MEASURER.with(|m| {
+        let estimate = || text.chars().next().map_or(0, layout::estimated_width);
         let Ok(mut m) = m.try_borrow_mut() else {
             return estimate();
         };
-        let Some(Measurer {
-            attributes,
-            char_width,
-            cache,
-        }) = m.as_mut()
-        else {
+        let Some(m) = m.as_mut() else {
             return estimate();
         };
-        if let Some(&width) = cache.get(key) {
-            return width;
+        let cached = match single {
+            Some(c) => m.chars.get(&c),
+            None => m.clusters.get(text),
+        };
+        if let Some(&units) = cached {
+            return units;
         }
-        let width = measure_width(key, attributes);
-        let units = (width / *char_width * CELL as f64).round() as usize;
-        cache.insert(key.to_owned(), units);
+        let units = match single {
+            Some(c) => m.units(c.encode_utf8(&mut [0; 4])),
+            None => m.units(text),
+        };
+        match single {
+            Some(c) => m.chars.insert(c, units),
+            None => m.clusters.insert(text.to_owned(), units),
+        };
         units
     })
+}
+
+impl Measurer {
+    fn units(&self, text: &str) -> usize {
+        let width = measure_width(text, &self.attributes);
+        (width / self.char_width * CELL as f64).round() as usize
+    }
 }
 
 /// `interval` 포인트마다 탭 자리를 두는 문단 모양. CoreText 기본값(28pt마다 12개)은 지운다.

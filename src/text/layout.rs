@@ -147,7 +147,7 @@ pub fn clusters(line: &str) -> impl Iterator<Item = (usize, usize, usize, usize)
         }
         // 이모지 표시가 붙으면 첫 글자만 잴 때보다 넓게 그려지므로 묶음째 잰다.
         let text = &line[start..end];
-        let width = if first != '\t' && text.contains(EMOJI_STYLE) {
+        let width = if end > start + first.len_utf8() && text.contains(EMOJI_STYLE) {
             measured(text)
         } else {
             char_width(first, position)
@@ -156,6 +156,21 @@ pub fn clusters(line: &str) -> impl Iterator<Item = (usize, usize, usize, usize)
         position += width;
         Some((start, end, at, width))
     })
+}
+
+/// `byte`가 글자 묶음 중간이면 그 묶음 끝으로 민다 (색 구간 경계 등이 묶음을 나누지 않도록).
+/// 앞뒤 글자만 보는 간단한 판정이다 (국기 짝은 보지 않는다).
+pub fn snap_forward(line: &str, mut byte: usize) -> usize {
+    while let (Some(prev), Some(next)) = (
+        line[..byte].chars().next_back(),
+        line[byte..].chars().next(),
+    ) {
+        if !is_extending(next) && prev != '\u{200D}' {
+            break;
+        }
+        byte += next.len_utf8();
+    }
+    byte
 }
 
 /// 줄 안의 바이트 위치 `byte`의 가로 위치(단위). 묶음 중간이면 그 묶음의 앞.
@@ -318,6 +333,9 @@ mod tests {
         let keycap = "1\u{FE0F}\u{20E3}x";
         assert_eq!(position_at(keycap, keycap.len() - 1), 2 * C);
         assert_eq!(position_at("\u{2764}x", 3), C);
+        assert_eq!(snap_forward(keycap, 1), 7);
+        assert_eq!(snap_forward(keycap, 7), 7);
+        assert_eq!(snap_forward(&text, 3 + 4), 3 + f); // 가족 이모지 안 → 끝
         // 묶음 안을 가리키는 바이트는 묶음 앞의 위치.
         assert_eq!(position_at(&text, 1), 0);
     }
