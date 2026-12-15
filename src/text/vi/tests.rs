@@ -601,3 +601,244 @@ fn long_lines_stay_local_and_correct() {
     // 키마다 줄 전체를 훑으면 몇 초가 걸린다.
     assert!(start.elapsed().as_millis() < 2000, "{:?}", start.elapsed());
 }
+
+#[test]
+fn multi_selection_insert_append_on_their_own_lines() {
+    // 한 줄에 ⌘D 세 개 → I / A (전에는 줄 수를 넘어 멈췄다)
+    let mut t = T::new("foo foo foo");
+    t.ed.set_selections(&[(0, 3), (4, 7), (8, 11)], 2);
+    t.vi.sync(&mut t.ed);
+    t.feed("I");
+    t.typed("<");
+    t.feed("<Esc>");
+    assert_eq!(t.text(), "<foo <foo <foo");
+    let mut t = T::new("foo foo foo");
+    t.ed.set_selections(&[(0, 3), (4, 7), (8, 11)], 2);
+    t.vi.sync(&mut t.ed);
+    t.feed("A");
+    t.typed(">");
+    t.feed("<Esc>");
+    assert_eq!(t.text(), "foo> foo> foo>");
+    // 떨어진 줄: 고른 줄에만
+    let mut t = T::new("foo\nbar\nfoo");
+    t.ed.set_selections(&[(0, 3), (8, 11)], 1);
+    t.vi.sync(&mut t.ed);
+    t.feed("A");
+    t.typed("X");
+    t.feed("<Esc>");
+    assert_eq!(t.text(), "fooX\nbar\nfooX");
+}
+
+#[test]
+fn visual_block_put_replaces_each_range() {
+    // 한 글자 레지스터 → 블록 줄마다
+    let (text, _) = run("abcd\nefgh\nijkl", "yllj<C-v>jp");
+    assert_eq!(text, "abcd\neagh\niakl");
+    let (text, _) = run("abcd\nefgh\nijkl", "yl<C-v>jjp");
+    assert_eq!(text, "abcd\nafgh\najkl");
+    // 블록 레지스터 → 줄마다 차례로
+    let (text, _) = run("ab\ncd\nxy\nzw", "<C-v>jy2jl<C-v>jp");
+    assert_eq!(text, "ab\ncd\nxa\nzc");
+    // 줄 레지스터 → 블록을 지우고 아래 줄에
+    let (text, _) = run("one\nabcd\nefgh", "yyjl<C-v>jlp");
+    assert_eq!(text, "one\nad\neh\none");
+    // 되돌리기는 한 번에
+    let mut t = T::new("abcd\nefgh\nijkl");
+    t.feed("yl<C-v>jjp");
+    t.feed("u");
+    assert_eq!(t.text(), "abcd\nefgh\nijkl");
+}
+
+/// 무작위 키·커서·여러 곳 선택으로 멈추지(panic) 않는지 본다. 오래 걸려서 평소엔 건너뛴다:
+/// `cargo test --release --lib fuzz_keys -- --ignored`
+#[test]
+#[ignore]
+fn fuzz_keys() {
+    let texts = [
+        "",
+        "a",
+        "foo foo foo",
+        "abcd\nefgh\nij",
+        "한글 단어\r\n둘째 줄\r\n",
+        "e\u{301}x 👍🏽 🇰🇷\n\n\tindent (x [y] {z}) \"q\" 'r'\nlast",
+        "foo\nbar\nfoo\n",
+    ];
+    let alphabet: Vec<&str> = vec![
+        "h",
+        "j",
+        "k",
+        "l",
+        "w",
+        "b",
+        "e",
+        "W",
+        "B",
+        "E",
+        "0",
+        "^",
+        "$",
+        "g_",
+        "gg",
+        "G",
+        "{",
+        "}",
+        "%",
+        "f",
+        "t",
+        "F",
+        "T",
+        ";",
+        ",",
+        "x",
+        "X",
+        "d",
+        "c",
+        "y",
+        "p",
+        "P",
+        "u",
+        "<C-r>",
+        ".",
+        "i",
+        "a",
+        "I",
+        "A",
+        "o",
+        "O",
+        "v",
+        "V",
+        "<C-v>",
+        "<Esc>",
+        "r",
+        "J",
+        "gJ",
+        "~",
+        "g~",
+        "gu",
+        "gU",
+        ">",
+        "<",
+        "s",
+        "S",
+        "D",
+        "C",
+        "Y",
+        "\"a",
+        "\"A",
+        "\"_",
+        "\"+",
+        "1",
+        "2",
+        "3",
+        "iw",
+        "aw",
+        "i\"",
+        "a(",
+        "i{",
+        "ip",
+        "ap",
+        "*",
+        "#",
+        "n",
+        "N",
+        "/o<CR>",
+        "?a<CR>",
+        ":2<CR>",
+        ":$<CR>",
+        ":set et<CR>",
+        ":u<CR>",
+        "ma",
+        "`a",
+        "'a",
+        "H",
+        "M",
+        "L",
+        "<C-d>",
+        "<C-u>",
+        "zz",
+        "<BS>",
+        "<CR>",
+        "<Tab>",
+        "Z",
+        "gv",
+        "o",
+        " ",
+        "q",
+        "é",
+        "한",
+    ];
+    let mut seed: u64 = 0x0bad_cafe_f00d_1337;
+    let mut rnd = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let start = std::time::Instant::now();
+    let mut iters = 0;
+    while start.elapsed().as_secs() < 20 {
+        let text = texts[rnd(texts.len())];
+        let mut t = T::new(text);
+        let mut log = String::new();
+        // 가끔 여러 곳 선택으로 시작
+        if rnd(4) == 0 && t.ed.buffer().len() > 4 {
+            let len = t.ed.buffer().len();
+            let mut pts: Vec<usize> = (0..rnd(3) + 2).map(|_| rnd(len + 1)).collect();
+            pts.sort();
+            pts.dedup();
+            let pts: Vec<usize> = pts
+                .into_iter()
+                .filter(|&p| t.ed.buffer().is_char_boundary(p))
+                .collect();
+            if pts.len() >= 2 {
+                let sels: Vec<(usize, usize)> = pts
+                    .chunks(2)
+                    .filter(|c| c.len() == 2)
+                    .map(|c| (c[0], c[1]))
+                    .collect();
+                if !sels.is_empty() {
+                    let n = sels.len();
+                    t.ed.set_selections(&sels, n - 1);
+                    log.push_str(&format!("[sels {sels:?}]"));
+                    t.vi.sync(&mut t.ed);
+                }
+            }
+        }
+        for _ in 0..40 {
+            let k = alphabet[rnd(alphabet.len())];
+            log.push_str(k);
+            log.push('|');
+            let choice = rnd(45);
+            let len = t.ed.buffer().len();
+            let mut p = rnd(len + 1);
+            while !t.ed.buffer().is_char_boundary(p) {
+                p -= 1;
+            }
+            let ext = rnd(2) == 0;
+            if t.vi.mode() == Mode::Insert && choice < 15 {
+                log.push_str("[ins]");
+            } else if choice < 3 {
+                log.push_str(&format!("[cur {p} {ext}]"));
+            }
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if t.vi.mode() == Mode::Insert && choice < 15 {
+                    t.ed.insert("z한");
+                    t.vi.after_change(&t.ed, true);
+                } else if choice < 3 {
+                    t.ed.set_cursor(p, ext);
+                    t.vi.sync(&mut t.ed);
+                    t.vi.after_change(&t.ed, false);
+                } else {
+                    t.feed(k);
+                }
+                let b = t.ed.buffer();
+                assert!(t.vi.cursor(&t.ed) <= b.len());
+            }));
+            if r.is_err() {
+                panic!("text={text:?} keys={log}");
+            }
+        }
+        iters += 1;
+    }
+    eprintln!("iters {iters}");
+}

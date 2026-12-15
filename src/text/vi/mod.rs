@@ -292,10 +292,11 @@ impl Vi {
                     let buf = ed.buffer();
                     let r = sel.range();
                     let last = prev_cell(buf, r.end).max(r.start);
+                    let (start, last) = (clamp_normal(buf, r.start), clamp_normal(buf, last));
                     self.visual = if sel.head >= sel.anchor {
-                        (r.start, last)
+                        (start, last.max(start))
                     } else {
-                        (last, r.start)
+                        (last.max(start), start)
                     };
                     self.mode = Mode::Visual(VisualKind::Char);
                 }
@@ -1037,6 +1038,8 @@ impl Vi {
         let line = line_of(buf, from);
         let last = last_line(buf);
         let r = content(buf, line);
+        // 줄바꿈(\r\n 사이 포함) 위에서 시작하지 않게.
+        let from = from.min(r.end);
         let keep_want = matches!(
             m,
             Motion::Up
@@ -1737,6 +1740,58 @@ impl Vi {
             let (old, old_kind) = Self::region_text(ed, &region);
             let ranges = Self::ranges(ed, &region);
             self.exit_visual();
+            if matches!(region, Region::Block(_)) && reg.kind == RegKind::Line {
+                // 줄 단위 글: 블록을 지우고 블록 아래 줄에 넣는다.
+                let below = line_of(ed.buffer(), ranges[ranges.len() - 1].start) + 1;
+                let edits: Vec<(Range<usize>, &str)> =
+                    ranges.iter().map(|r| (r.clone(), "")).collect();
+                ed.begin_group();
+                ed.replace_ranges(&edits);
+                let buf = ed.buffer();
+                let lines = reg.text.repeat(n).replace('\n', nl);
+                let at = if below <= last_line(buf) {
+                    let at = buf.line_start(below);
+                    ed.replace_ranges(&[(at..at, &lines)]);
+                    at
+                } else {
+                    let end = buf.len();
+                    let t = format!("{nl}{}", lines.strip_suffix(nl).unwrap_or(&lines));
+                    ed.replace_ranges(&[(end..end, &t)]);
+                    end + nl.len()
+                };
+                ed.end_group();
+                ed.set_cursor(
+                    first_non_blank(ed.buffer(), line_of(ed.buffer(), at)),
+                    false,
+                );
+                self.write_register(sh, host, None, old, old_kind, true);
+                return Effect::None;
+            }
+            if matches!(region, Region::Block(_)) {
+                // 블록: 구간마다 따로 바꾼다 (사이의 글은 그대로).
+                // 한 줄 글이면 모든 구간에, 블록 레지스터면 줄마다 차례로 (vim과 같음).
+                let single = reg.kind == RegKind::Char && !reg.text.contains('\n');
+                let pieces: Vec<String> = if single {
+                    vec![reg.text.repeat(n); ranges.len()]
+                } else {
+                    let lines: Vec<&str> = reg.text.split('\n').collect();
+                    (0..ranges.len())
+                        .map(|i| lines.get(i).map_or(String::new(), |l| l.repeat(n)))
+                        .collect()
+                };
+                let edits: Vec<(Range<usize>, &str)> = ranges
+                    .iter()
+                    .zip(&pieces)
+                    .map(|(r, t)| (r.clone(), t.as_str()))
+                    .collect();
+                let first = ranges[0].start;
+                ed.begin_group();
+                ed.replace_ranges(&edits);
+                ed.end_group();
+                ed.set_cursor(clamp_normal(ed.buffer(), first), false);
+                self.write_register(sh, host, None, old, old_kind, true);
+                return Effect::None;
+            }
             let range = ranges[0].start..ranges.last().map_or(0, |r| r.end);
             let lines_region = matches!(region, Region::Lines(..));
             let mut t = reg.text.repeat(n);
@@ -2062,6 +2117,7 @@ impl Vi {
         let col = |off: usize| {
             let l = line_of(buf, off);
             let c = content(buf, l);
+            let off = off.clamp(c.start, c.end);
             let t = buf.slice(c.clone());
             let x = position_at(&t, off - c.start);
             let w = clusters(&t[off - c.start..])
@@ -2155,6 +2211,7 @@ impl Vi {
                     let c = |off: usize| {
                         let l = line_of(buf, off);
                         let cs = content(buf, l);
+                        let off = off.clamp(cs.start, cs.end);
                         let t = buf.slice(cs.clone());
                         let x = position_at(&t, off - cs.start);
                         x + clusters(&t[off - cs.start..])
@@ -2163,14 +2220,19 @@ impl Vi {
                     };
                     c(a).max(c(h))
                 };
+                // ⌘D·박스로 고른 구간이면 그 앞(I)·뒤(A)에 그대로 넣는다.
+                let explicit = self
+                    .ranges
+                    .as_ref()
+                    .is_some_and(|(snap, _)| *snap == self.visual && !dollar);
                 self.exit_visual();
-                let (la, _) = (line_of(buf, ranges.first().map_or(lo, |r| r.start)), 0);
                 let mut heads = Vec::new();
                 let mut pads: Vec<(Range<usize>, String)> = Vec::new();
-                for (i, r) in ranges.iter().enumerate() {
-                    let l = la + i;
-                    let c = content(buf, l);
-                    if append {
+                for r in &ranges {
+                    let c = content(buf, line_of(buf, r.start));
+                    if explicit {
+                        heads.push(if append { r.end } else { r.start });
+                    } else if append {
                         if dollar {
                             heads.push(c.end);
                         } else if r.end >= c.end {
@@ -2325,7 +2387,10 @@ fn multi_ranges(ed: &Editor) -> Option<MultiRanges> {
         }
     };
     let (p, f) = (sels[primary], sels[far]);
-    let corners = (corner(f.anchor, f.head), corner(p.head, p.anchor));
+    let corners = (
+        clamp_normal(buf, corner(f.anchor, f.head)),
+        clamp_normal(buf, corner(p.head, p.anchor)),
+    );
     Some((corners, sels.iter().map(|s| s.range()).collect()))
 }
 
