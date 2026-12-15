@@ -20,6 +20,7 @@ pub struct Ivars {
     find_field: Retained<NSTextField>,
     replace_field: Retained<NSTextField>,
     case_box: Retained<NSButton>,
+    regex_box: Retained<NSButton>,
     status: Retained<NSTextField>,
 }
 
@@ -129,7 +130,20 @@ impl FindPanel {
         let case_box = unsafe {
             NSButton::checkboxWithTitle_target_action(ns_string!("대소문자 구분"), None, None, mtm)
         };
-        case_box.setFrame(frame(field_x, row(2.0), field_w, ROW_H));
+        case_box.setFrame(frame(field_x, row(2.0), field_w / 2.0, ROW_H));
+        // SAFETY: 위와 같다.
+        let regex_box = unsafe {
+            NSButton::checkboxWithTitle_target_action(ns_string!("정규식"), None, None, mtm)
+        };
+        regex_box.setFrame(frame(
+            field_x + field_w / 2.0,
+            row(2.0),
+            field_w / 2.0,
+            ROW_H,
+        ));
+        regex_box.setToolTip(Some(ns_string!(
+            "예: \\d+  ^\\s*$  (\\w+)=(\\w+)\n바꾸기에서 $1 $2, 줄바꿈 \\n, 탭 \\t"
+        )));
         let status = NSTextField::labelWithString(ns_string!(""), mtm);
         status.setFrame(frame(field_x, row(3.0) + 3.0, field_w, ROW_H - 6.0));
 
@@ -141,6 +155,7 @@ impl FindPanel {
             content.addSubview(view);
         }
         content.addSubview(&case_box);
+        content.addSubview(&regex_box);
         content.addSubview(&status);
 
         let ivars = Ivars {
@@ -148,6 +163,7 @@ impl FindPanel {
             find_field,
             replace_field,
             case_box,
+            regex_box,
             status,
         };
         let this: Retained<Self> = {
@@ -222,10 +238,20 @@ impl FindPanel {
         document::current(self.mtm()).map(|doc| doc.editor().clone())
     }
 
+    /// 입력칸과 체크로 찾기를 만든다. 정규식이 틀렸으면 상태 줄에 알리고 None.
     fn searcher(&self) -> Option<Searcher> {
         let iv = self.ivars();
         let needle = iv.find_field.stringValue().to_string();
         let case_sensitive = iv.case_box.state() == NSControlStateValueOn;
+        if iv.regex_box.state() == NSControlStateValueOn && !needle.is_empty() {
+            return match Searcher::regex(&needle, case_sensitive) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    self.set_status(&e);
+                    None
+                }
+            };
+        }
         Searcher::new(&needle, case_sensitive)
     }
 

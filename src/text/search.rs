@@ -6,18 +6,29 @@
 //!
 //! 찾는 말과 문서가 모두 올바른 UTF-8이므로 바이트 단위 일치는 항상 글자
 //! 경계에서 시작하고 끝난다. 대소문자 무시는 지금은 영문(ASCII)만 한다.
+//!
+//! 정규식은 regex-lite로 찾는다 (선형 시간, 작다). 문서를 통째로 복사하지 않고
+//! 줄 경계에 맞춘 1 MB 덩어리씩 앞뒤 글자와 함께 복사해 찾는다. 그래서 `^` `$`
+//! `\b`는 맞게 동작하지만, 한 덩어리를 넘는 여러 줄 일치는 찾지 못한다.
 
 use std::ops::Range;
 
 use super::Buffer;
 
+/// 찾기. 그대로 찾기(KMP)와 정규식 두 가지.
 pub struct Searcher {
-    /// 찾는 말 (대소문자 무시면 소문자로 바꾼 것).
+    /// 찾는 말 (대소문자 무시면 소문자로 바꾼 것). 정규식이면 비어 있다.
     needle: Vec<u8>,
     /// KMP 실패 함수: `fail[i]` = needle[..=i]의 가장 긴 진접두사이자 접미사 길이.
     fail: Vec<usize>,
     case_sensitive: bool,
+    regex: Option<regex_lite::Regex>,
 }
+
+/// 정규식 덩어리 크기.
+const BLOCK: usize = 1 << 20;
+/// 덩어리 앞뒤로 더 복사해 보는 글자 (줄이 아주 길 때 `\b` `$` 등을 맞게 보려고).
+const CONTEXT: usize = 4096;
 
 impl Searcher {
     /// 빈 말은 찾을 수 없으므로 None.
@@ -45,14 +56,49 @@ impl Searcher {
             needle,
             fail,
             case_sensitive,
+            regex: None,
         })
     }
 
+    /// 정규식으로 찾는다. `^` `$`는 줄마다 (\r\n도). 잘못된 식이면 오류 글.
+    pub fn regex(pattern: &str, case_sensitive: bool) -> Result<Self, String> {
+        if pattern.is_empty() {
+            return Err("찾을 내용이 비어 있습니다".into());
+        }
+        let regex = regex_lite::RegexBuilder::new(pattern)
+            .case_insensitive(!case_sensitive)
+            .multi_line(true)
+            .crlf(true)
+            .build()
+            .map_err(|e| {
+                // 첫 줄만 (regex-lite 오류는 여러 줄로 위치를 그린다).
+                let text = e.to_string();
+                let last = text.lines().last().unwrap_or("").trim().to_string();
+                format!("잘못된 정규식: {last}")
+            })?;
+        Ok(Self {
+            needle: Vec::new(),
+            fail: Vec::new(),
+            case_sensitive,
+            regex: Some(regex),
+        })
+    }
+
+    pub fn is_regex(&self) -> bool {
+        self.regex.is_some()
+    }
+
+    /// 그대로 찾기의 말 길이 (정규식이면 0: 일치마다 다르다).
     pub fn needle_len(&self) -> usize {
         self.needle.len()
     }
 
-    /// 찾는 말과 정확히 같은지 (대소문자 설정 반영).
+    /// `replacement`로 바꾸면 글이 길어질 수 있는지 (가로 폭을 다시 잴지).
+    pub fn may_grow(&self, replacement: &str) -> bool {
+        self.is_regex() || replacement.len() > self.needle.len()
+    }
+
+    /// 찾는 말과 정확히 같은지 (대소문자 설정 반영). 그대로 찾기 전용.
     pub fn is_match(&self, text: &str) -> bool {
         text.len() == self.needle.len()
             && text
@@ -110,13 +156,33 @@ impl Searcher {
     }
 
     /// `from` 뒤의 첫 일치. 없으면 문서 처음부터 다시 찾는다.
+    /// 정규식의 빈 일치가 바로 `from`에 있으면 건너뛴다 (같은 자리를 되풀이하지 않게).
     pub fn find_next(&self, buffer: &Buffer, from: usize) -> Option<Range<usize>> {
+        let from = from.min(buffer.len());
+        if self.is_regex() {
+            let found = self
+                .first_regex(buffer, from..buffer.len() + 1, buffer.len())
+                .filter(|m| !(m.is_empty() && m.start == from));
+            return found
+                .or_else(|| {
+                    let next = next_boundary(buffer, from);
+                    self.first_regex(buffer, next..buffer.len() + 1, buffer.len())
+                        .filter(|_| next > from)
+                })
+                .or_else(|| self.first_regex(buffer, 0..from, buffer.len()));
+        }
         self.first_in(buffer, from..buffer.len())
             .or_else(|| self.first_in(buffer, 0..(from + self.needle_len() - 1).min(buffer.len())))
     }
 
     /// `before` 앞에서 끝나는 마지막 일치. 없으면 문서 끝에서부터 다시 찾는다.
     pub fn find_prev(&self, buffer: &Buffer, before: usize) -> Option<Range<usize>> {
+        let before = before.min(buffer.len());
+        if self.is_regex() {
+            return self
+                .last_regex(buffer, 0..before, before)
+                .or_else(|| self.last_regex(buffer, 0..buffer.len() + 1, buffer.len()));
+        }
         self.last_in(buffer, 0..before).or_else(|| {
             self.last_in(
                 buffer,
@@ -125,13 +191,106 @@ impl Searcher {
         })
     }
 
+    /// `pos`보다 앞에서 시작하는 마지막 일치 (끝은 `pos`를 넘어도 된다).
+    /// 없으면 문서 끝에서부터 다시 찾는다 (vi의 `?`·`N`).
+    pub fn find_prev_start(&self, buffer: &Buffer, pos: usize) -> Option<Range<usize>> {
+        let pos = pos.min(buffer.len());
+        if self.is_regex() {
+            return self
+                .last_regex(buffer, 0..pos, buffer.len())
+                .or_else(|| self.last_regex(buffer, 0..buffer.len() + 1, buffer.len()));
+        }
+        self.find_prev(buffer, (pos + self.needle_len() - 1).min(buffer.len()))
+    }
+
     pub fn find_all(&self, buffer: &Buffer) -> Vec<Range<usize>> {
         let mut all = Vec::new();
-        self.scan(buffer, 0..buffer.len(), |m| {
+        self.each(buffer, 0..buffer.len(), |m| {
             all.push(m);
             true
         });
         all
+    }
+
+    /// `range` 안의 겹치지 않는 일치를 앞에서부터 넘긴다. false를 돌려주면 멈춘다.
+    pub fn each(
+        &self,
+        buffer: &Buffer,
+        range: Range<usize>,
+        mut on_match: impl FnMut(Range<usize>) -> bool,
+    ) {
+        match &self.regex {
+            Some(re) => regex_scan(
+                re,
+                buffer,
+                range.start..range.end + 1,
+                range.end,
+                |_, m, _| on_match(m),
+            ),
+            None => self.scan(buffer, range, on_match),
+        }
+    }
+
+    /// `range` 안의 일치마다 (구간, 바꿀 글). 정규식이면 `$1` `${이름}` `$0`을
+    /// 펼치고, `\n` `\t` `\\`도 바꾼다. 그대로 찾기면 `replacement` 그대로.
+    pub fn replacements(
+        &self,
+        buffer: &Buffer,
+        range: Range<usize>,
+        replacement: &str,
+    ) -> Vec<(Range<usize>, String)> {
+        let mut out = Vec::new();
+        match &self.regex {
+            Some(re) => {
+                let template = unescape(replacement);
+                regex_scan(
+                    re,
+                    buffer,
+                    range.start..range.end + 1,
+                    range.end,
+                    |text, m, base| {
+                        out.push((m.clone(), expand(re, text, m.start - base, &template)));
+                        true
+                    },
+                );
+            }
+            None => self.scan(buffer, range, |m| {
+                out.push((m, replacement.to_string()));
+                true
+            }),
+        }
+        out
+    }
+
+    /// `range`가 바로 일치하는 곳이면 바꿀 글 (바꾸기 버튼: 선택이 일치인지 볼 때).
+    pub fn replacement_at(
+        &self,
+        buffer: &Buffer,
+        range: Range<usize>,
+        replacement: &str,
+    ) -> Option<String> {
+        match &self.regex {
+            Some(re) => {
+                let template = unescape(replacement);
+                let mut found = None;
+                regex_scan(
+                    re,
+                    buffer,
+                    range.start..range.start + 1,
+                    buffer.len(),
+                    |text, m, base| {
+                        if m == range {
+                            found = Some(expand(re, text, m.start - base, &template));
+                        }
+                        false
+                    },
+                );
+                found
+            }
+            None => self
+                .is_match(&buffer.slice(range))
+                .then(|| replacement.to_string()),
+        }
     }
 
     fn first_in(&self, buffer: &Buffer, range: Range<usize>) -> Option<Range<usize>> {
@@ -151,6 +310,185 @@ impl Searcher {
         });
         found
     }
+
+    /// 시작이 `starts` 안이고 끝이 `end_limit`을 넘지 않는 첫 정규식 일치.
+    fn first_regex(
+        &self,
+        buffer: &Buffer,
+        starts: Range<usize>,
+        end_limit: usize,
+    ) -> Option<Range<usize>> {
+        let re = self.regex.as_ref()?;
+        let mut found = None;
+        regex_scan(re, buffer, starts, end_limit, |_, m, _| {
+            found = Some(m);
+            false
+        });
+        found
+    }
+
+    /// 시작이 `starts` 안이고 끝이 `end_limit`을 넘지 않는 마지막 정규식 일치.
+    /// 뒤에서부터 덩어리씩 본다 (문서 끝 근처에서 처음부터 훑지 않게).
+    fn last_regex(
+        &self,
+        buffer: &Buffer,
+        starts: Range<usize>,
+        end_limit: usize,
+    ) -> Option<Range<usize>> {
+        let re = self.regex.as_ref()?;
+        let mut hi = starts.end.min(buffer.len() + 1);
+        while hi > starts.start {
+            let lo = hi.saturating_sub(BLOCK).max(starts.start);
+            let lo = prev_boundary(buffer, lo).max(starts.start);
+            let mut found = None;
+            regex_scan(re, buffer, lo..hi, end_limit, |_, m, _| {
+                found = Some(m);
+                true
+            });
+            if found.is_some() {
+                return found;
+            }
+            hi = lo;
+        }
+        None
+    }
+}
+
+/// 정규식 일치를 앞에서부터 찾는다: 시작이 `starts` 안(문서 끝의 빈 일치를 위해
+/// `starts.end`는 문서 길이 + 1까지 된다)이고 끝이 `end_limit` 이하인 것.
+/// `on_match(덩어리 글, 일치 구간, 덩어리 시작 위치)`가 false면 멈춘다.
+fn regex_scan(
+    re: &regex_lite::Regex,
+    buffer: &Buffer,
+    starts: Range<usize>,
+    end_limit: usize,
+    mut on_match: impl FnMut(&str, Range<usize>, usize) -> bool,
+) {
+    let len = buffer.len();
+    let end_limit = end_limit.min(len);
+    let mut start = starts.start.min(len);
+    let stop = starts.end.min(len + 1);
+    // 앞 일치의 끝 (겹치지 않게, 빈 일치가 바로 뒤에 붙지 않게).
+    let mut last_end: Option<usize> = None;
+    while start < stop {
+        let block_end = (start + BLOCK).min(stop);
+        // 앞뒤 글자: 앞은 줄 처음이나 CONTEXT까지, 뒤는 줄 끝(줄바꿈 포함)이나 CONTEXT까지.
+        let line_start = buffer.line_start(buffer.line_of_offset(start));
+        let base = prev_boundary(buffer, start.saturating_sub(CONTEXT).max(line_start));
+        let probe = block_end.min(len);
+        let line = buffer.line_of_offset(probe);
+        let line_end = if line + 1 < buffer.line_count() {
+            buffer.line_start(line + 1)
+        } else {
+            len
+        };
+        let ctx_end = next_boundary_at_or_after(buffer, line_end.min(probe + CONTEXT).max(probe));
+        // 덩어리 끝이 줄 끝이나 문서 끝이 아니면, 거기에 닿은 일치는 잘린 것일 수 있다.
+        let cut = ctx_end < line_end;
+        let text = buffer.slice(base..ctx_end);
+        let mut pos = start - base;
+        let mut next_start = block_end;
+        loop {
+            if pos > text.len() {
+                break;
+            }
+            let Some(m) = re.find_at(&text, pos) else {
+                break;
+            };
+            let (ms, me) = (base + m.start(), base + m.end());
+            if ms >= block_end {
+                break;
+            }
+            if cut && m.end() == text.len() && ms > start {
+                // 잘렸을 수 있다: 다음 덩어리를 이 일치 자리에서 다시 시작한다.
+                next_start = ms;
+                break;
+            }
+            pos = if m.start() == m.end() {
+                m.end() + text[m.end()..].chars().next().map_or(1, char::len_utf8)
+            } else {
+                m.end()
+            };
+            let touching_empty = m.start() == m.end() && last_end == Some(ms);
+            // \r\n 사이에서 시작하거나 끝나는 일치는 버린다 (줄바꿈을 반만 지우지 않게).
+            let bytes = text.as_bytes();
+            let inside_crlf =
+                |i: usize| i > 0 && i < bytes.len() && bytes[i - 1] == b'\r' && bytes[i] == b'\n';
+            if inside_crlf(m.start()) || inside_crlf(m.end()) {
+                continue;
+            }
+            if me > end_limit || touching_empty {
+                if me > end_limit && ms >= end_limit {
+                    return;
+                }
+                continue;
+            }
+            last_end = Some(me);
+            if !on_match(&text, ms..me, base) {
+                return;
+            }
+        }
+        start = match last_end {
+            Some(e) if e > next_start => e,
+            _ => next_start,
+        };
+    }
+}
+
+/// 바꿀 글의 `\n` `\t` `\\`를 글자로 (정규식 모드).
+fn unescape(template: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut chars = template.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `text`의 `at`에서 시작하는 일치로 `$1` 등을 펼친다.
+fn expand(re: &regex_lite::Regex, text: &str, at: usize, template: &str) -> String {
+    let mut out = String::new();
+    if let Some(caps) = re.captures_at(text, at) {
+        caps.expand(template, &mut out);
+    }
+    out
+}
+
+fn prev_boundary(buffer: &Buffer, mut at: usize) -> usize {
+    at = at.min(buffer.len());
+    while at > 0 && !buffer.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+fn next_boundary_at_or_after(buffer: &Buffer, mut at: usize) -> usize {
+    at = at.min(buffer.len());
+    while at < buffer.len() && !buffer.is_char_boundary(at) {
+        at += 1;
+    }
+    at
+}
+
+/// `at` 다음 글자 경계 (문서 끝이면 그대로).
+fn next_boundary(buffer: &Buffer, at: usize) -> usize {
+    if at >= buffer.len() {
+        return buffer.len();
+    }
+    next_boundary_at_or_after(buffer, at + 1)
 }
 
 #[cfg(test)]
@@ -228,5 +566,141 @@ mod tests {
     #[test]
     fn empty_needle_is_rejected() {
         assert!(Searcher::new("", true).is_none());
+    }
+
+    fn rx(p: &str) -> Searcher {
+        Searcher::regex(p, true).unwrap()
+    }
+
+    #[test]
+    fn regex_find_next_prev_and_wrap() {
+        let buffer = fragmented("ab12 cd345\nx9 한글7");
+        let s = rx(r"\d+");
+        assert_eq!(s.find_all(&buffer), vec![2..4, 7..10, 12..13, 20..21]);
+        assert_eq!(s.find_next(&buffer, 4), Some(7..10));
+        assert_eq!(s.find_next(&buffer, 21), Some(2..4)); // 처음으로
+        assert_eq!(s.find_prev(&buffer, 7), Some(2..4));
+        assert_eq!(s.find_prev(&buffer, 2), Some(20..21)); // 끝으로
+        assert_eq!(s.find_prev_start(&buffer, 8), Some(7..10));
+        // ^ $ 는 줄마다, \r\n 도
+        let buffer = Buffer::from_bytes(b"foo\r\nbar foo\r\nfoo".to_vec());
+        assert_eq!(rx("^foo").find_all(&buffer), vec![0..3, 14..17]);
+        assert_eq!(rx("foo$").find_all(&buffer), vec![0..3, 9..12, 14..17]);
+        // 커서가 줄 가운데여도 ^ 를 거기서 맞추지 않는다
+        assert_eq!(rx("^bar").find_next(&buffer, 6), Some(5..8));
+        assert_eq!(rx("^ar").find_next(&buffer, 6), None);
+        // 대소문자
+        let s = Searcher::regex("FOO", false).unwrap();
+        assert_eq!(s.find_all(&buffer).len(), 3);
+        assert!(Searcher::regex("(", true).is_err());
+        assert!(Searcher::regex("", true).is_err());
+    }
+
+    #[test]
+    fn regex_empty_matches_advance() {
+        let buffer = Buffer::from_bytes(b"ab\n\ncd".to_vec());
+        let s = rx("^");
+        assert_eq!(s.find_all(&buffer), vec![0..0, 3..3, 4..4]);
+        // 빈 일치에서 다음 찾기는 같은 자리에 머물지 않는다
+        assert_eq!(s.find_next(&buffer, 0), Some(3..3));
+        assert_eq!(s.find_next(&buffer, 4), Some(0..0));
+        let s = rx("$");
+        assert_eq!(s.find_all(&buffer), vec![2..2, 3..3, 6..6]);
+        // a* 는 겹치지 않고, 앞 일치 바로 뒤의 빈 일치는 없다
+        let buffer = Buffer::from_bytes(b"baab".to_vec());
+        assert_eq!(rx("a*").find_all(&buffer), vec![0..0, 1..3, 4..4]);
+    }
+
+    #[test]
+    fn regex_replacements_expand_groups() {
+        let buffer = Buffer::from_bytes("이름: 홍길동, 나이: 30\nkey=value".as_bytes().to_vec());
+        let s = rx(r"(\w+)=(\w+)");
+        let plan = s.replacements(&buffer, 0..buffer.len(), r"$2=$1\t\\$0\n");
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].1, "value=key\t\\key=value\n");
+        let s = rx(r"(?<n>\d+)");
+        let plan = s.replacements(&buffer, 0..buffer.len(), "[${n}]");
+        assert_eq!(plan[0].1, "[30]");
+        // 선택이 바로 일치일 때만
+        let at = buffer.text().find("key").unwrap();
+        let s = rx(r"(\w+)=(\w+)");
+        assert_eq!(
+            s.replacement_at(&buffer, at..at + 9, "$2"),
+            Some("value".to_string())
+        );
+        assert_eq!(s.replacement_at(&buffer, at..at + 3, "$2"), None);
+    }
+
+    #[test]
+    fn regex_across_blocks_and_long_lines() {
+        // 덩어리 경계(1 MB)에 걸친 일치, 한 줄이 아주 긴 경우도 빠짐없이
+        let mut text = String::new();
+        let mut expected = Vec::new();
+        while text.len() < 3 * BLOCK {
+            text.push_str(&"x".repeat(997));
+            expected.push(text.len()..text.len() + 6);
+            text.push_str("needle");
+        }
+        let buffer = Buffer::from_bytes(text.clone().into_bytes());
+        let s = rx("needle");
+        assert_eq!(s.find_all(&buffer), expected);
+        // 덩어리 끝에서 잘릴 뻔한 긴 일치
+        let s = rx("x+needle");
+        assert_eq!(s.find_all(&buffer).len(), expected.len());
+        assert_eq!(
+            s.find_prev(&buffer, buffer.len()).map(|m| m.end),
+            Some(expected.last().unwrap().end)
+        );
+        // $ 는 진짜 줄 끝에서만
+        let s = rx("needle$");
+        assert_eq!(
+            s.find_all(&buffer),
+            vec![expected.last().unwrap().clone()]
+                .into_iter()
+                .filter(|m| m.end == buffer.len())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn regex_matches_whole_text_search() {
+        // 덩어리로 찾은 결과 = 문서 전체를 한 번에 찾은 결과
+        let texts = [
+            "",
+            "a\nb\r\n\r\nccc",
+            "가나 다라\n마바 사아\n",
+            "x  y\tz\n\n  end",
+            "aaa\nbab\n",
+        ];
+        let pats = [
+            r"\w+",
+            "^",
+            "$",
+            r"\s*",
+            "a*",
+            r"^\s*$",
+            r"\b",
+            "가|다라",
+            r"(?s).",
+            r"\n",
+        ];
+        for t in texts {
+            let buffer = fragmented(t);
+            for p in pats {
+                let re = regex_lite::RegexBuilder::new(p)
+                    .multi_line(true)
+                    .crlf(true)
+                    .build()
+                    .unwrap();
+                // \r\n 사이에 걸치는 일치는 일부러 버린다.
+                let inside = |i: usize| i > 0 && t.as_bytes()[i - 1..].starts_with(b"\r\n");
+                let want: Vec<Range<usize>> = re
+                    .find_iter(t)
+                    .map(|m| m.range())
+                    .filter(|m| !inside(m.start) && !inside(m.end))
+                    .collect();
+                assert_eq!(rx(p).find_all(&buffer), want, "text {t:?} pattern {p:?}");
+            }
+        }
     }
 }

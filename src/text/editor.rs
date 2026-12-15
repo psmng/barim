@@ -933,23 +933,31 @@ impl Editor {
         }
     }
 
-    /// 주 선택이 찾는 말이면 바꾸고, 다음 일치를 선택한다. 바꿨으면 true.
-    pub fn replace_next(&mut self, searcher: &Searcher, replacement: &str) -> bool {
+    /// 주 선택이 찾는 말이면 바꾸고, 다음 일치를 선택한다. (바꿨는지, 다음을 찾았는지)
+    /// 정규식이면 `$1` 등을 펼친다.
+    pub fn replace_next(&mut self, searcher: &Searcher, replacement: &str) -> (bool, bool) {
         let sel = self.sels[self.primary];
-        let replaced = searcher.is_match(&self.buffer.slice(sel.range()));
-        if replaced {
-            let text = normalize_newlines(replacement, self.newline);
+        let text = (!sel.is_empty() || searcher.is_regex())
+            .then(|| searcher.replacement_at(&self.buffer, sel.range(), replacement))
+            .flatten();
+        let replaced = text.is_some();
+        if let Some(text) = text {
+            let text = normalize_newlines(&text, self.newline);
             let before = self.cursors();
             self.sels = vec![sel];
             self.primary = 0;
             self.edit(vec![(sel.range(), &text)], Kind::Other, before);
         }
-        self.find_next(searcher);
-        replaced
+        let found = self.find_next(searcher);
+        (replaced, found)
     }
 
     /// 문서의 모든 일치를 바꾼다. 실행 취소 한 번에 되돌아간다. 바꾼 개수를 돌려준다.
     pub fn replace_all(&mut self, searcher: &Searcher, replacement: &str) -> usize {
+        let range = 0..self.buffer.len();
+        if searcher.is_regex() {
+            return self.replace_each(searcher, range, replacement);
+        }
         let matches = searcher.find_all(&self.buffer);
         if matches.is_empty() {
             return 0;
@@ -971,6 +979,49 @@ impl Editor {
         let after = self.cursors();
         self.history.record_replace(replacement, before, after);
         count
+    }
+
+    /// `range` 안의 일치를 일치마다 다른 글로 바꾼다 (정규식, vi `:s`).
+    /// 실행 취소 한 번. 커서는 첫 바꾼 곳으로. 바꾼 개수.
+    pub fn replace_each(
+        &mut self,
+        searcher: &Searcher,
+        range: Range<usize>,
+        replacement: &str,
+    ) -> usize {
+        let plan = searcher.replacements(&self.buffer, range, replacement);
+        self.apply_replacements(plan)
+    }
+
+    /// (구간, 넣을 글) 목록을 한꺼번에 바꾸고 한 단계로 기록한다. 구간은 앞에서 뒤로
+    /// 겹치지 않아야 한다. 커서는 첫 구간 자리로. 바꾼 개수.
+    pub fn apply_replacements(&mut self, plan: Vec<(Range<usize>, String)>) -> usize {
+        let plan: Vec<(Range<usize>, String)> = plan
+            .into_iter()
+            .map(|(r, t)| (r, normalize_newlines(&t, self.newline)))
+            .filter(|(r, t)| !(r.is_empty() && t.is_empty()))
+            .collect();
+        if plan.is_empty() {
+            return 0;
+        }
+        let before = self.cursors();
+        let record: Vec<Edit> = plan
+            .iter()
+            .map(|(r, t)| Edit {
+                offset: r.start,
+                deleted: self.buffer.slice(r.clone()),
+                inserted: t.clone(),
+            })
+            .collect();
+        let batch: Vec<(Range<usize>, &str)> =
+            plan.iter().map(|(r, t)| (r.clone(), t.as_str())).collect();
+        self.apply_to_buffer(&batch);
+        let first = plan[0].0.start;
+        self.sels = vec![Selection::cursor(first)];
+        self.primary = 0;
+        let after = self.cursors();
+        self.history.record(record, Kind::Other, before, after);
+        plan.len()
     }
 
     /// 이 문서의 줄바꿈 방식("\n" 또는 "\r\n")으로 줄을 바꾼다.
@@ -1454,13 +1505,13 @@ mod tests {
         let s = Searcher::new("cat", false).unwrap();
         assert!(e.find_next(&s));
         assert_eq!(e.selection(), 0..3);
-        assert!(e.replace_next(&s, "고양이"));
+        assert!(e.replace_next(&s, "고양이").0);
         assert_eq!(e.buffer().text(), "고양이 dog cat bird CAT");
         assert_eq!(e.selection(), 14..17); // 다음 일치가 선택됨
         assert!(e.find_prev(&s));
         assert_eq!(e.selection(), 23..26); // 앞에 없으니 끝으로 돌아감 → "CAT"
         e.set_cursor(0, false);
-        assert!(!e.replace_next(&s, "x")); // 선택이 일치가 아니면 바꾸지 않고 찾기만
+        assert!(!e.replace_next(&s, "x").0); // 선택이 일치가 아니면 바꾸지 않고 찾기만
         assert_eq!(e.selection(), 14..17);
     }
 

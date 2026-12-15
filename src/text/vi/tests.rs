@@ -748,6 +748,16 @@ fn fuzz_keys() {
         "n",
         "N",
         "/o<CR>",
+        ":%s/a/bb/g<CR>",
+        ":s/\\w\\+/[&]/<CR>",
+        ":'<,'>s/^/# /<CR>",
+        "&",
+        ":s/$/\\r/<CR>",
+        "/^\\s*$<CR>",
+        ":.,+2s/x*/-/g<CR>",
+        ":%s/\\n//<CR>",
+        "/[<CR>",
+        ":s/(/)/<CR>",
         "?a<CR>",
         ":2<CR>",
         ":$<CR>",
@@ -847,4 +857,83 @@ fn fuzz_keys() {
         iters += 1;
     }
     eprintln!("iters {iters}");
+}
+
+#[test]
+fn substitute_commands() {
+    // 이 줄 첫 번째만 / g
+    let (text, _) = run("a a a\na a", ":s/a/b/<CR>");
+    assert_eq!(text, "b a a\na a");
+    let (text, _) = run("a a a\na a", ":s/a/b/g<CR>");
+    assert_eq!(text, "b b b\na a");
+    // 전체, 그룹, &
+    let (text, _) = run("key=value\nx=1", r":%s/\(\w\+\)=\(\w\+\)/\2:\1 [&]/<CR>");
+    assert_eq!(text, "value:key [key=value]\n1:x [x=1]");
+    // 범위 숫자, $, ., +n
+    let (text, _) = run("x\nx\nx\nx", ":2,3s/x/y/<CR>");
+    assert_eq!(text, "x\ny\ny\nx");
+    let (text, _) = run("x\nx\nx\nx", "j:.,$s/x/z/<CR>");
+    assert_eq!(text, "x\nz\nz\nz");
+    let (text, _) = run("x\nx\nx\nx", ":.,+1s/x/w/<CR>");
+    assert_eq!(text, "w\nw\nx\nx");
+    // 비주얼 줄 범위 '<,'> 가 미리 채워진다
+    let (text, _) = run("a\na\na", "jVj:s/a/b/<CR>");
+    assert_eq!(text, "a\nb\nb");
+    // 다른 구분자, 줄 끝 $, 줄바꿈 넣기 \r
+    let (text, _) = run("/usr/bin\n/opt", r":%s#/#\\#g<CR>");
+    assert_eq!(text, "\\usr\\bin\n\\opt");
+    let (text, _) = run("a\nb", ":%s/$/;/<CR>");
+    assert_eq!(text, "a;\nb;");
+    let (text, _) = run("a,b", r":s/,/\r/<CR>");
+    assert_eq!(text, "a\nb");
+    // CRLF 문서: 줄바꿈은 문서 방식으로, $ 는 \r 앞
+    let (text, _) = run("a,b\r\nc\r\n", r":%s/$/!/<CR>:1s/,/\r/<CR>");
+    assert_eq!(text, "a\r\nb!\r\nc!\r\n!");
+    // 대소문자 플래그, 빈 패턴은 마지막 찾기, & 와 :& 로 다시
+    let (text, _) = run("Foo foo", ":s/foo/x/gi<CR>");
+    assert_eq!(text, "x x");
+    let (text, _) = run("ab ab\nab ab", "/b<CR>:s//c/<CR>j&");
+    assert_eq!(text, "ac ab\nac ab");
+    let (text, _) = run("ab ab\nab ab", ":s/a/z/<CR>j:&&<CR>");
+    assert_eq!(text, "zb ab\nzb ab");
+    // 한글
+    let (text, _) = run("사과 배 사과", ":s/사과/귤/g<CR>");
+    assert_eq!(text, "귤 배 귤");
+    // 실행 취소 한 번, 커서는 마지막으로 바꾼 줄
+    let mut t = T::new("x\n  x\nx");
+    t.feed(":%s/x/y/<CR>");
+    assert_eq!(t.text(), "y\n  y\ny");
+    assert_eq!(t.cur(), 6);
+    assert_eq!(t.vi.status().message.unwrap().0, "3곳을 바꿨습니다 (3줄)");
+    t.feed("u");
+    assert_eq!(t.text(), "x\n  x\nx");
+    // 세기만, 없으면 알림, e 플래그
+    let mut t = T::new("a a\na");
+    t.feed(":%s/a//gn<CR>");
+    assert_eq!(t.text(), "a a\na");
+    assert_eq!(t.vi.status().message.unwrap().0, "3곳 일치 (2줄)");
+    assert_eq!(t.feed(":s/zzz/y/<CR>"), Effect::Beep);
+    assert_eq!(t.feed(":s/zzz/y/e<CR>"), Effect::None);
+    assert_eq!(t.feed(r":s/\(/y/<CR>"), Effect::Beep);
+    assert!(t.vi.status().message.unwrap().0.starts_with("잘못된 패턴"));
+}
+
+#[test]
+fn vim_patterns_in_search() {
+    let mut t = T::new("foo12 bar foo7\nend");
+    t.feed(r"/foo\d\+<CR>");
+    assert_eq!(t.cur(), 10);
+    t.feed("n");
+    assert_eq!(t.cur(), 0);
+    t.feed(r"/^end<CR>");
+    assert_eq!(t.cur(), 15);
+    t.feed(r"?\<bar\><CR>");
+    assert_eq!(t.cur(), 6);
+    // 범위만 있으면 그 줄로
+    t.feed(":1<CR>:+1<CR>");
+    assert_eq!(t.cur(), 15);
+    // * 는 글자 그대로 (점 등)
+    let mut t = T::new("a.b x a.b axb");
+    t.feed("*");
+    assert_eq!(t.cur(), 6);
 }
