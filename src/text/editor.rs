@@ -182,12 +182,7 @@ impl Editor {
         let Some(step) = self.history.pop_undo() else {
             return;
         };
-        match &step.change {
-            Change::Edits(edits) => self.apply_to_buffer(&history::backward(edits)),
-            Change::Replace(r) => {
-                self.buffer.replace_many(&r.backward());
-            }
-        }
+        self.apply_change(&step.change, false);
         self.restore(&step.before);
         self.history.push_redo(step);
     }
@@ -196,14 +191,90 @@ impl Editor {
         let Some(step) = self.history.pop_redo() else {
             return;
         };
-        match &step.change {
-            Change::Edits(edits) => self.apply_to_buffer(&history::forward(edits)),
-            Change::Replace(r) => {
-                self.buffer.replace_many(&r.forward());
-            }
-        }
+        self.apply_change(&step.change, true);
         self.restore(&step.after);
         self.history.push_undo(step);
+    }
+
+    /// 기록한 변경을 다시 하거나(`forward`) 되돌린다.
+    fn apply_change(&mut self, change: &Change, forward: bool) {
+        match change {
+            Change::Edits(edits) if forward => self.apply_to_buffer(&history::forward(edits)),
+            Change::Edits(edits) => self.apply_to_buffer(&history::backward(edits)),
+            Change::Replace(r) if forward => {
+                self.buffer.replace_many(&r.forward());
+            }
+            Change::Replace(r) => {
+                self.buffer.replace_many(&r.backward());
+            }
+            Change::Group(changes) if forward => {
+                for c in changes {
+                    self.apply_change(c, true);
+                }
+            }
+            Change::Group(changes) => {
+                for c in changes.iter().rev() {
+                    self.apply_change(c, false);
+                }
+            }
+        }
+    }
+
+    /// 지금부터 [`Editor::end_group`]까지의 편집을 실행 취소 한 단계로 묶는다 (vi 명령 등).
+    pub fn begin_group(&mut self) {
+        self.history.begin_group();
+    }
+
+    pub fn end_group(&mut self) {
+        self.history.end_group();
+    }
+
+    /// 여러 구간을 한꺼번에 바꾸고 한 단계로 기록한다. 구간은 앞에서 뒤 순서로
+    /// 겹치지 않아야 한다. 바꾼 뒤에는 구간마다 넣은 글자 뒤에 커서가 하나씩 남는다.
+    pub fn replace_ranges(&mut self, edits: &[(Range<usize>, &str)]) {
+        if edits.is_empty() {
+            return;
+        }
+        let before = self.cursors();
+        self.sels = edits
+            .iter()
+            .map(|(r, _)| Selection::new(r.start, r.end))
+            .collect();
+        self.primary = 0;
+        self.edit(edits.to_vec(), Kind::Other, before);
+    }
+
+    /// 커서를 여러 개 둔다 (선택 없음). `primary`는 `heads` 안의 번호.
+    pub fn set_cursors(&mut self, heads: &[usize], primary: usize) {
+        if heads.is_empty() {
+            return;
+        }
+        let len = self.buffer.len();
+        self.sels = heads
+            .iter()
+            .map(|&h| Selection::cursor(self.clamp_to_boundary(h.min(len))))
+            .collect();
+        self.primary = primary.min(heads.len() - 1);
+        self.normalize();
+    }
+
+    /// 선택을 여러 개 둔다: (anchor, head) 목록. `primary`는 그 안의 번호.
+    pub fn set_selections(&mut self, sels: &[(usize, usize)], primary: usize) {
+        if sels.is_empty() {
+            return;
+        }
+        let len = self.buffer.len();
+        self.sels = sels
+            .iter()
+            .map(|&(a, h)| {
+                Selection::new(
+                    self.clamp_to_boundary(a.min(len)),
+                    self.clamp_to_boundary(h.min(len)),
+                )
+            })
+            .collect();
+        self.primary = primary.min(sels.len() - 1);
+        self.normalize();
     }
 
     /// 실행 취소 기록용 커서 상태.

@@ -1,0 +1,2265 @@
+//! vi 모드: 키를 vi 명령으로 해석해 [`Editor`]에 적용한다.
+//!
+//! - 노멀·비주얼(문자/줄/블록) 모드의 키는 모두 여기서 처리한다.
+//! - 입력 모드에서는 글자 입력·입력기(IME)를 플랫폼이 평소처럼 처리하고,
+//!   Esc만 여기로 보낸다. 입력한 글자는 Esc 때 버퍼에서 읽어 `.` 반복에 쓴다.
+//! - 명령줄(`:` `/` `?`)의 글자도 여기로 보낸다 ([`Vi::command_text`]).
+//!
+//! 명령 하나(입력 모드에서 친 글자 포함)는 실행 취소 한 단계다.
+//! 레지스터·마지막 찾기·`.` 반복은 문서(창)끼리 나눠 쓴다 ([`Shared`]).
+
+mod parse;
+pub mod text;
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use super::Editor;
+use super::layout::{CELL, clusters, position_at};
+use super::search::Searcher;
+use parse::{
+    Action, Command, Find, InsertAt, Motion, Object, ObjectKind, Op, Parse, Target, parse,
+};
+pub use parse::{ScrollTo, VisualKind};
+use text::{
+    char_end, clamp_normal, content, first_non_blank, indent_of, last_line, line_of, prev_in_line,
+};
+
+/// vi가 받는 키. 글자는 플랫폼이 입력기와 상관없이 영문 자판 글자로 바꿔 준다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Char(char),
+    /// Ctrl + 글자 (소문자).
+    Ctrl(char),
+    Esc,
+    Enter,
+    Backspace,
+    Tab,
+    Delete,
+    Insert,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Normal,
+    Insert,
+    Visual(VisualKind),
+    /// `:` `/` `?` 명령줄
+    CommandLine,
+}
+
+/// 플랫폼이 해야 할 일.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    None,
+    Beep,
+    Save,
+    Close { force: bool },
+    SaveClose,
+    Scroll(ScrollTo),
+    ScrollLines(isize),
+}
+
+/// 플랫폼이 vi에 주는 것.
+pub trait Host {
+    fn clipboard(&mut self) -> Option<String>;
+    fn set_clipboard(&mut self, text: &str);
+    /// 화면에 보이는 줄 범위 (H M L, Ctrl-d 등).
+    fn visible_lines(&self) -> Range<usize>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegKind {
+    Char,
+    Line,
+    Block,
+}
+
+#[derive(Debug, Clone)]
+struct Register {
+    /// 줄바꿈은 늘 `\n`. 줄 단위면 `\n`으로 끝나고, 블록이면 줄들을 `\n`으로 잇는다.
+    text: String,
+    kind: RegKind,
+}
+
+/// `:set`으로 바꾸는 설정.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    pub ignorecase: bool,
+    pub smartcase: bool,
+    /// 이름 없는 레지스터를 시스템 클립보드와 같이 쓴다 (`clipboard=unnamed`).
+    pub clipboard: bool,
+    pub shiftwidth: usize,
+    pub expandtab: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            ignorecase: false,
+            smartcase: false,
+            clipboard: false,
+            shiftwidth: 4,
+            expandtab: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Search {
+    pattern: String,
+    forward: bool,
+    /// * # 처럼 낱말 전체만.
+    whole: bool,
+}
+
+/// 문서끼리 나눠 쓰는 vi 상태.
+#[derive(Default)]
+pub struct Shared {
+    registers: HashMap<char, Register>,
+    search: Option<Search>,
+    find: Option<(Find, char)>,
+    /// `.`으로 되풀이할 마지막 변경과 그때 입력한 글자.
+    repeat: Option<(Command, Option<String>)>,
+    last_insert: String,
+    pub options: Options,
+}
+
+/// 상태 표시줄에 보일 것.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    /// "-- 입력 --" 등. 노멀 모드는 빈 문자열.
+    pub mode: &'static str,
+    /// 입력 중인 명령 키 (예: `2d`).
+    pub keys: String,
+    /// 명령줄 (앞 글자 포함, 예: `:wq`).
+    pub command: Option<String>,
+    /// 알림, 오류면 true.
+    pub message: Option<(String, bool)>,
+}
+
+struct InsertSession {
+    /// 입력을 시작한 자리 (주 커서).
+    start: usize,
+    count: usize,
+    /// o / O: 되풀이할 때 앞에 붙일 줄바꿈 + 들여쓰기.
+    open: Option<String>,
+    /// `.`으로 되풀이할 명령.
+    command: Option<Command>,
+}
+
+/// 연산자가 다룰 곳.
+enum Region {
+    Chars(Range<usize>),
+    /// 첫 줄, 끝 줄
+    Lines(usize, usize),
+    /// 줄마다 구간 (위에서 아래)
+    Block(Vec<Range<usize>>),
+}
+
+/// 이동의 종류 (연산자가 다룰 범위를 정한다).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Exclusive,
+    Inclusive,
+    Linewise,
+}
+
+/// `$`로 정한 가로 위치 (줄 끝).
+const END: usize = usize::MAX;
+
+/// 문서 하나의 vi 상태.
+pub struct Vi {
+    mode: Mode,
+    keys: Vec<Key>,
+    prefix: char,
+    command: String,
+    marked: String,
+    message: Option<(String, bool)>,
+    /// 위아래 이동에서 지킬 가로 위치 (layout 단위, [`END`]는 줄 끝).
+    want: Option<usize>,
+    /// 비주얼 모드의 (고정 끝, 커서). 둘 다 글자 시작 자리.
+    visual: (usize, usize),
+    last_visual: Option<(VisualKind, usize, usize)>,
+    marks: HashMap<char, usize>,
+    /// 마지막으로 건너뛰기 전 자리 ('' ``).
+    jump: Option<usize>,
+    insert: Option<InsertSession>,
+    replaying: bool,
+}
+
+impl Default for Vi {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Vi {
+    pub fn new() -> Self {
+        Self {
+            mode: Mode::Normal,
+            keys: Vec::new(),
+            prefix: ':',
+            command: String::new(),
+            marked: String::new(),
+            message: None,
+            want: None,
+            visual: (0, 0),
+            last_visual: None,
+            marks: HashMap::new(),
+            jump: None,
+            insert: None,
+            replaying: false,
+        }
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// 블록 커서를 그릴 자리 (노멀·비주얼), 입력 모드에서는 편집기 커서.
+    pub fn cursor(&self, ed: &Editor) -> usize {
+        match self.mode {
+            Mode::Visual(_) => self.visual.1,
+            _ => ed.head(),
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        let mode = match self.mode {
+            Mode::Normal | Mode::CommandLine => "",
+            Mode::Insert => "-- 입력 --",
+            Mode::Visual(VisualKind::Char) => "-- 비주얼 --",
+            Mode::Visual(VisualKind::Line) => "-- 비주얼 줄 --",
+            Mode::Visual(VisualKind::Block) => "-- 비주얼 블록 --",
+        };
+        let keys = self.keys.iter().map(|k| key_name(*k)).collect();
+        let command = (self.mode == Mode::CommandLine)
+            .then(|| format!("{}{}{}", self.prefix, self.command, self.marked));
+        Status {
+            mode,
+            keys,
+            command,
+            message: self.message.clone(),
+        }
+    }
+
+    /// 알림을 보인다 (플랫폼이 저장 결과 등을 알릴 때).
+    pub fn notify(&mut self, text: impl Into<String>, error: bool) {
+        self.message = Some((text.into(), error));
+    }
+
+    /// vi를 켜거나 마우스·메뉴로 커서가 바뀐 뒤 상태를 맞춘다.
+    pub fn sync(&mut self, ed: &mut Editor) {
+        match self.mode {
+            Mode::Normal | Mode::Visual(_) => {
+                let sel = ed.selections()[ed.primary()];
+                if sel.is_empty() {
+                    if matches!(self.mode, Mode::Visual(_)) {
+                        self.mode = Mode::Normal;
+                    }
+                    if ed.selections().len() == 1 {
+                        let at = clamp_normal(ed.buffer(), ed.head());
+                        ed.set_cursor(at, false);
+                    }
+                } else {
+                    // 마우스로 고른 곳은 비주얼 모드로.
+                    let buf = ed.buffer();
+                    let r = sel.range();
+                    let last = prev_cell(buf, r.end).max(r.start);
+                    self.visual = if sel.head >= sel.anchor {
+                        (r.start, last)
+                    } else {
+                        (last, r.start)
+                    };
+                    if !matches!(self.mode, Mode::Visual(_)) {
+                        self.mode = Mode::Visual(VisualKind::Char);
+                    }
+                    self.show_visual(ed);
+                }
+            }
+            Mode::Insert | Mode::CommandLine => {}
+        }
+    }
+
+    /// 명령줄에 글자를 넣는다 (입력기로 친 글자 포함).
+    pub fn command_text(&mut self, text: &str) {
+        if self.mode == Mode::CommandLine {
+            self.command.push_str(text);
+            self.marked.clear();
+        }
+    }
+
+    /// 명령줄에서 조합 중인 글자.
+    pub fn set_marked(&mut self, text: &str) {
+        self.marked = text.to_string();
+    }
+
+    /// 키 하나를 처리한다.
+    pub fn key(
+        &mut self,
+        sh: &mut Shared,
+        ed: &mut Editor,
+        host: &mut dyn Host,
+        key: Key,
+    ) -> Effect {
+        self.message = None;
+        match self.mode {
+            Mode::Insert => self.insert_key(sh, ed, key),
+            Mode::CommandLine => self.command_key(sh, ed, host, key),
+            Mode::Normal | Mode::Visual(_) => {
+                if matches!(key, Key::Esc | Key::Ctrl('c') | Key::Ctrl('['))
+                    && !self.keys.is_empty()
+                {
+                    self.keys.clear();
+                    return Effect::None;
+                }
+                self.keys.push(key);
+                let visual = matches!(self.mode, Mode::Visual(_));
+                match parse(&self.keys, visual) {
+                    Parse::Incomplete => Effect::None,
+                    Parse::Invalid => {
+                        self.keys.clear();
+                        Effect::Beep
+                    }
+                    Parse::Done(cmd) => {
+                        self.keys.clear();
+                        let effect = self.run(sh, ed, host, cmd);
+                        self.settle(ed);
+                        effect
+                    }
+                }
+            }
+        }
+    }
+
+    /// 명령 뒤 커서·선택을 모드에 맞춘다.
+    fn settle(&mut self, ed: &mut Editor) {
+        match self.mode {
+            Mode::Normal => {
+                let at = clamp_normal(ed.buffer(), ed.head());
+                ed.set_cursor(at, false);
+            }
+            Mode::Visual(_) => self.show_visual(ed),
+            Mode::Insert | Mode::CommandLine => {}
+        }
+    }
+
+    // ---- 입력 모드 ----
+
+    fn insert_key(&mut self, sh: &mut Shared, ed: &mut Editor, key: Key) -> Effect {
+        match key {
+            Key::Esc | Key::Ctrl('c') | Key::Ctrl('[') => {
+                self.end_insert(sh, ed);
+                self.settle(ed);
+            }
+            Key::Char(c) => ed.insert(c.encode_utf8(&mut [0; 4])),
+            Key::Tab => ed.insert("\t"),
+            Key::Enter => ed.insert_newline(),
+            Key::Backspace | Key::Ctrl('h') => ed.delete_backward(),
+            Key::Delete => ed.delete_forward(),
+            Key::Ctrl('w') => ed.delete_word_backward(),
+            Key::Ctrl('u') => ed.delete_to_line_start(),
+            Key::Left => ed.move_cursor(super::Motion::Left, false),
+            Key::Right => ed.move_cursor(super::Motion::Right, false),
+            Key::Up => ed.move_cursor(super::Motion::Up, false),
+            Key::Down => ed.move_cursor(super::Motion::Down, false),
+            _ => return Effect::Beep,
+        }
+        Effect::None
+    }
+
+    fn begin_insert(
+        &mut self,
+        ed: &Editor,
+        count: usize,
+        open: Option<String>,
+        command: Option<Command>,
+    ) {
+        self.mode = Mode::Insert;
+        self.want = None;
+        self.insert = Some(InsertSession {
+            start: ed.head(),
+            count,
+            open,
+            command,
+        });
+    }
+
+    fn end_insert(&mut self, sh: &mut Shared, ed: &mut Editor) {
+        self.mode = Mode::Normal;
+        let Some(session) = self.insert.take() else {
+            return;
+        };
+        let head = ed.head();
+        let buf = ed.buffer();
+        let inserted = if session.start <= head && buf.is_char_boundary(session.start) {
+            buf.slice(session.start..head)
+        } else {
+            String::new()
+        };
+        if session.count > 1 && !inserted.is_empty() && ed.selections().len() == 1 {
+            let unit = match &session.open {
+                Some(prefix) => format!("{prefix}{inserted}"),
+                None => inserted.clone(),
+            };
+            ed.insert(&unit.repeat(session.count - 1));
+        }
+        let normalized = inserted.replace("\r\n", "\n");
+        if !self.replaying
+            && let Some(cmd) = session.command
+        {
+            sh.repeat = Some((cmd, Some(normalized.clone())));
+        }
+        sh.last_insert = normalized;
+        // 여러 줄에 넣었으면 첫 줄 넣은 자리로, 아니면 한 글자 앞으로 (vim과 같음).
+        let at = if ed.selections().len() > 1 {
+            ed.selections()[0].head - inserted.len().min(ed.selections()[0].head)
+        } else {
+            prev_in_line(ed.buffer(), ed.head()).unwrap_or(ed.head())
+        };
+        ed.set_cursor(at, false);
+        ed.end_group();
+    }
+
+    // ---- 명령줄 ----
+
+    fn command_key(
+        &mut self,
+        sh: &mut Shared,
+        ed: &mut Editor,
+        host: &mut dyn Host,
+        key: Key,
+    ) -> Effect {
+        match key {
+            Key::Esc | Key::Ctrl('c') | Key::Ctrl('[') => {
+                self.mode = Mode::Normal;
+                self.command.clear();
+                self.marked.clear();
+            }
+            Key::Enter | Key::Ctrl('m') => {
+                self.mode = Mode::Normal;
+                let line = std::mem::take(&mut self.command);
+                self.marked.clear();
+                let effect = if self.prefix == ':' {
+                    self.ex(sh, ed, &line)
+                } else {
+                    self.search_command(sh, ed, &line)
+                };
+                self.settle(ed);
+                return effect;
+            }
+            Key::Backspace | Key::Ctrl('h') => {
+                if self.command.pop().is_none() {
+                    self.mode = Mode::Normal;
+                }
+            }
+            Key::Ctrl('u') => self.command.clear(),
+            Key::Ctrl('w') => {
+                let t = self.command.trim_end();
+                let cut = t
+                    .char_indices()
+                    .rev()
+                    .find(|(_, c)| c.is_whitespace())
+                    .map_or(0, |(i, c)| i + c.len_utf8());
+                self.command.truncate(cut);
+            }
+            Key::Char(c) => self.command.push(c),
+            Key::Tab => self.command.push('\t'),
+            _ => {}
+        }
+        let _ = host;
+        Effect::None
+    }
+
+    fn search_command(&mut self, sh: &mut Shared, ed: &mut Editor, pattern: &str) -> Effect {
+        let forward = self.prefix == '/';
+        if !pattern.is_empty() {
+            sh.search = Some(Search {
+                pattern: pattern.to_string(),
+                forward,
+                whole: false,
+            });
+        } else if let Some(s) = &mut sh.search {
+            s.forward = forward;
+            s.whole = false;
+        }
+        let from = ed.head();
+        match self.search(sh, ed, from, false, 1) {
+            Some(at) => {
+                self.jump = Some(from);
+                ed.set_cursor(at, false);
+                Effect::None
+            }
+            None => Effect::Beep,
+        }
+    }
+
+    fn ex(&mut self, sh: &mut Shared, ed: &mut Editor, line: &str) -> Effect {
+        let cmd = line.trim().trim_start_matches(':').trim();
+        if cmd.is_empty() {
+            return Effect::None;
+        }
+        let buf = ed.buffer();
+        if let Ok(n) = cmd.parse::<usize>() {
+            let line = n.saturating_sub(1).min(last_line(buf));
+            self.jump = Some(ed.head());
+            ed.set_cursor(first_non_blank(buf, line), false);
+            return Effect::None;
+        }
+        if cmd == "$" {
+            let line = last_line(buf);
+            ed.set_cursor(first_non_blank(buf, line), false);
+            return Effect::None;
+        }
+        let name_len = cmd
+            .char_indices()
+            .find(|(_, c)| !c.is_ascii_alphabetic())
+            .map_or(cmd.len(), |(i, _)| i);
+        let name = &cmd[..name_len];
+        let rest = &cmd[name_len..];
+        let bang = rest.starts_with('!');
+        let arg = rest.trim_start_matches('!').trim();
+        match name {
+            "w" | "write" | "wa" | "wall" if arg.is_empty() => Effect::Save,
+            "q" | "quit" | "clo" | "close" | "qa" | "qall" | "quitall" if arg.is_empty() => {
+                Effect::Close { force: bang }
+            }
+            "wq" | "x" | "xit" | "exi" | "exit" | "wqa" | "xa" if arg.is_empty() => {
+                Effect::SaveClose
+            }
+            "u" | "undo" => {
+                self.undo(ed, 1);
+                Effect::None
+            }
+            "red" | "redo" => {
+                self.redo(ed, 1);
+                Effect::None
+            }
+            "noh" | "nohlsearch" => Effect::None,
+            "se" | "set" => {
+                self.set_options(sh, arg);
+                Effect::None
+            }
+            _ => {
+                self.notify(format!("지원하지 않는 명령: {cmd}"), true);
+                Effect::Beep
+            }
+        }
+    }
+
+    fn set_options(&mut self, sh: &mut Shared, arg: &str) {
+        let o = &mut sh.options;
+        if arg.is_empty() {
+            let text = format!(
+                "{}ignorecase {}smartcase {}expandtab shiftwidth={} clipboard={}",
+                if o.ignorecase { "" } else { "no" },
+                if o.smartcase { "" } else { "no" },
+                if o.expandtab { "" } else { "no" },
+                o.shiftwidth,
+                if o.clipboard { "unnamed" } else { "" },
+            );
+            self.notify(text, false);
+            return;
+        }
+        for item in arg.split_whitespace() {
+            let ok = match item {
+                "ic" | "ignorecase" => {
+                    o.ignorecase = true;
+                    true
+                }
+                "noic" | "noignorecase" => {
+                    o.ignorecase = false;
+                    true
+                }
+                "scs" | "smartcase" => {
+                    o.smartcase = true;
+                    true
+                }
+                "noscs" | "nosmartcase" => {
+                    o.smartcase = false;
+                    true
+                }
+                "et" | "expandtab" => {
+                    o.expandtab = true;
+                    true
+                }
+                "noet" | "noexpandtab" => {
+                    o.expandtab = false;
+                    true
+                }
+                "nu" | "number" | "nonu" | "nonumber" => true,
+                _ => match item.split_once('=') {
+                    Some(("sw" | "shiftwidth", v)) => match v.parse::<usize>() {
+                        Ok(n) if (1..=16).contains(&n) => {
+                            o.shiftwidth = n;
+                            true
+                        }
+                        _ => false,
+                    },
+                    Some(("cb" | "clipboard", v)) => match v {
+                        "unnamed" | "unnamedplus" => {
+                            o.clipboard = true;
+                            true
+                        }
+                        "" => {
+                            o.clipboard = false;
+                            true
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                },
+            };
+            if !ok {
+                self.notify(format!("알 수 없는 설정: {item}"), true);
+                return;
+            }
+        }
+    }
+
+    // ---- 명령 실행 ----
+
+    fn run(
+        &mut self,
+        sh: &mut Shared,
+        ed: &mut Editor,
+        host: &mut dyn Host,
+        cmd: Command,
+    ) -> Effect {
+        let n = cmd.count();
+        let cur = match self.mode {
+            Mode::Visual(_) => self.visual.1,
+            _ => ed.head(),
+        };
+        match cmd.action {
+            Action::Move(m) => {
+                let Some((at, _)) = self.target(sh, ed, host, m, cmd.count, cur, false) else {
+                    return Effect::Beep;
+                };
+                if is_jump(m) {
+                    self.jump = Some(cur);
+                }
+                let at = clamp_normal(ed.buffer(), at);
+                match self.mode {
+                    Mode::Visual(_) => self.visual.1 = at,
+                    _ => ed.set_cursor(at, false),
+                }
+                return self.take_scroll(m, host);
+            }
+            Action::Operate(op, target) => {
+                let Some(region) = self.region(sh, ed, host, op, target, cmd.count, cur) else {
+                    return Effect::Beep;
+                };
+                self.apply(sh, ed, host, op, region, cmd, cur);
+            }
+            Action::DeleteChar | Action::DeleteCharBefore | Action::Substitute => {
+                let buf = ed.buffer();
+                let r = content(buf, line_of(buf, cur));
+                let range = if cmd.action == Action::DeleteCharBefore {
+                    let mut a = cur;
+                    for _ in 0..n {
+                        match prev_in_line(buf, a) {
+                            Some(p) => a = p,
+                            None => break,
+                        }
+                    }
+                    a..cur
+                } else {
+                    let mut b = cur;
+                    for _ in 0..n {
+                        if b >= r.end {
+                            break;
+                        }
+                        b = char_end(buf, b).min(r.end);
+                    }
+                    cur..b
+                };
+                let op = if cmd.action == Action::Substitute {
+                    Op::Change
+                } else {
+                    Op::Delete
+                };
+                if range.is_empty() && op == Op::Delete {
+                    return Effect::Beep;
+                }
+                self.apply(sh, ed, host, op, Region::Chars(range), cmd, cur);
+            }
+            Action::DeleteToEnd | Action::ChangeToEnd => {
+                let buf = ed.buffer();
+                let line = (line_of(buf, cur) + n - 1).min(last_line(buf));
+                let end = content(buf, line).end;
+                let op = if cmd.action == Action::DeleteToEnd {
+                    Op::Delete
+                } else {
+                    Op::Change
+                };
+                self.apply(sh, ed, host, op, Region::Chars(cur..end.max(cur)), cmd, cur);
+            }
+            Action::YankLine | Action::SubstituteLine => {
+                let buf = ed.buffer();
+                let line = line_of(buf, cur);
+                let end = (line + n - 1).min(last_line(buf));
+                let op = if cmd.action == Action::YankLine {
+                    Op::Yank
+                } else {
+                    Op::Change
+                };
+                self.apply(sh, ed, host, op, Region::Lines(line, end), cmd, cur);
+            }
+            Action::Replace(c) => return self.replace_chars(sh, ed, cmd, c, cur),
+            Action::ToggleCaseChar => {
+                let buf = ed.buffer();
+                let r = content(buf, line_of(buf, cur));
+                if cur >= r.end {
+                    return Effect::Beep;
+                }
+                let mut b = cur;
+                for _ in 0..n {
+                    if b >= r.end {
+                        break;
+                    }
+                    b = char_end(buf, b).min(r.end);
+                }
+                let t = toggle_case(&buf.slice(cur..b));
+                ed.replace_ranges(&[(cur..b, &t)]);
+                ed.set_cursor(b.min(r.end + t.len() - (b - cur)), false);
+                let at = clamp_normal(ed.buffer(), cur + t.len());
+                ed.set_cursor(at, false);
+                self.record(sh, cmd);
+            }
+            Action::Join(spaces) => {
+                if let Mode::Visual(_) = self.mode {
+                    let (a, b) = self.visual_lines(ed);
+                    self.exit_visual();
+                    return self.join(sh, ed, cmd, a, (b - a + 1).max(2), spaces);
+                }
+                let line = line_of(ed.buffer(), cur);
+                return self.join(sh, ed, cmd, line, n.max(2), spaces);
+            }
+            Action::Put(before) => return self.put(sh, ed, host, cmd, before, cur),
+            Action::Undo => self.undo(ed, n),
+            Action::Redo => self.redo(ed, n),
+            Action::Repeat => {
+                let Some((mut c, inserted)) = sh.repeat.clone() else {
+                    return Effect::Beep;
+                };
+                if cmd.count.is_some() {
+                    c.count = cmd.count;
+                }
+                self.replaying = true;
+                let effect = self.run(sh, ed, host, c);
+                if self.mode == Mode::Insert {
+                    if let Some(t) = inserted {
+                        ed.insert(&t.replace('\n', ed.newline()));
+                    }
+                    self.end_insert(sh, ed);
+                }
+                self.replaying = false;
+                return effect;
+            }
+            Action::Insert(at) => self.insert_at(ed, cmd, at, cur),
+            Action::Visual(kind) => match self.mode {
+                Mode::Visual(k) if k == kind => self.exit_visual(),
+                Mode::Visual(_) => {
+                    self.mode = Mode::Visual(kind);
+                }
+                _ => {
+                    self.visual = (cur, cur);
+                    self.mode = Mode::Visual(kind);
+                }
+            },
+            Action::Reselect => {
+                let Some((kind, a, h)) = self.last_visual else {
+                    return Effect::Beep;
+                };
+                let buf = ed.buffer();
+                self.visual = (clamp_normal(buf, a), clamp_normal(buf, h));
+                self.mode = Mode::Visual(kind);
+            }
+            Action::CommandLine(prefix) => {
+                if let Mode::Visual(_) = self.mode {
+                    self.exit_visual();
+                    ed.set_cursor(cur, false);
+                }
+                self.mode = Mode::CommandLine;
+                self.prefix = prefix;
+                self.command.clear();
+                self.marked.clear();
+            }
+            Action::SetMark(c) => {
+                if !c.is_ascii_alphabetic() {
+                    return Effect::Beep;
+                }
+                self.marks.insert(c.to_ascii_lowercase(), cur);
+            }
+            Action::Scroll(to) => return Effect::Scroll(to),
+            Action::ScrollLines(d) => return Effect::ScrollLines(d * n as isize),
+            Action::SaveClose => return Effect::SaveClose,
+            Action::ForceClose => return Effect::Close { force: true },
+            Action::SwapEnds => self.visual = (self.visual.1, self.visual.0),
+            Action::VisualOp(op, lines) => {
+                let Mode::Visual(kind) = self.mode else {
+                    return Effect::Beep;
+                };
+                let region = self.visual_region(ed, kind, lines && op != Op::Yank, lines);
+                let start = match &region {
+                    Region::Chars(r) => r.start,
+                    Region::Lines(a, _) => ed.buffer().line_start(*a),
+                    Region::Block(rs) => rs.first().map_or(cur, |r| r.start),
+                };
+                self.exit_visual();
+                ed.set_cursor(start, false);
+                let cmd = Command {
+                    count: if matches!(op, Op::Indent | Op::Outdent) {
+                        cmd.count
+                    } else {
+                        None
+                    },
+                    ..cmd
+                };
+                self.apply(sh, ed, host, op, region, cmd, start);
+            }
+            Action::Select(obj) => {
+                let Mode::Visual(_) = self.mode else {
+                    return Effect::Beep;
+                };
+                let Some(region) = self.object(ed, obj, n, cur) else {
+                    return Effect::Beep;
+                };
+                let buf = ed.buffer();
+                match region {
+                    Region::Chars(r) if !r.is_empty() => {
+                        self.visual = (r.start, prev_cell(buf, r.end).max(r.start));
+                    }
+                    Region::Lines(a, b) => {
+                        self.mode = Mode::Visual(VisualKind::Line);
+                        self.visual = (buf.line_start(a), buf.line_start(b));
+                    }
+                    _ => return Effect::Beep,
+                }
+            }
+            Action::VisualInsert(append) => return self.visual_insert(ed, append),
+            Action::Escape => {
+                if let Mode::Visual(_) = self.mode {
+                    self.exit_visual();
+                    ed.set_cursor(cur, false);
+                }
+            }
+        }
+        Effect::None
+    }
+
+    fn take_scroll(&mut self, m: Motion, host: &dyn Host) -> Effect {
+        let page = host.visible_lines().len().max(2);
+        match m {
+            Motion::HalfPageDown => Effect::ScrollLines((page / 2) as isize),
+            Motion::HalfPageUp => Effect::ScrollLines(-((page / 2) as isize)),
+            Motion::PageDown => Effect::ScrollLines(page.saturating_sub(2).max(1) as isize),
+            Motion::PageUp => Effect::ScrollLines(-(page.saturating_sub(2).max(1) as isize)),
+            _ => Effect::None,
+        }
+    }
+
+    fn record(&self, sh: &mut Shared, cmd: Command) {
+        if !self.replaying && !matches!(self.mode, Mode::Visual(_)) {
+            sh.repeat = Some((cmd, None));
+        }
+    }
+
+    fn undo(&mut self, ed: &mut Editor, n: usize) {
+        for _ in 0..n {
+            if !ed.can_undo() {
+                self.notify("더 되돌릴 것이 없습니다", false);
+                break;
+            }
+            ed.undo();
+        }
+        let at = ed.selections()[0].range().start;
+        ed.set_cursor(clamp_normal(ed.buffer(), at), false);
+    }
+
+    fn redo(&mut self, ed: &mut Editor, n: usize) {
+        for _ in 0..n {
+            if !ed.can_redo() {
+                self.notify("다시 할 것이 없습니다", false);
+                break;
+            }
+            ed.redo();
+        }
+        let at = ed.selections()[0].range().start;
+        ed.set_cursor(clamp_normal(ed.buffer(), at), false);
+    }
+
+    // ---- 이동 ----
+
+    /// 이동 결과 자리와 종류. 못 움직이면 None. `op`면 연산자가 쓸 자리 (줄 끝 허용).
+    #[allow(clippy::too_many_arguments)]
+    fn target(
+        &mut self,
+        sh: &mut Shared,
+        ed: &Editor,
+        host: &dyn Host,
+        m: Motion,
+        count: Option<usize>,
+        from: usize,
+        op: bool,
+    ) -> Option<(usize, Kind)> {
+        let buf = ed.buffer();
+        let n = count.unwrap_or(1);
+        let line = line_of(buf, from);
+        let last = last_line(buf);
+        let r = content(buf, line);
+        let keep_want = matches!(
+            m,
+            Motion::Up
+                | Motion::Down
+                | Motion::HalfPageDown
+                | Motion::HalfPageUp
+                | Motion::PageDown
+                | Motion::PageUp
+        );
+        if !keep_want {
+            self.want = None;
+        }
+        let vertical = |vi: &mut Vi, target: usize| -> (usize, Kind) {
+            let want = vi.want.unwrap_or_else(|| {
+                let t = text::text(buf, line);
+                position_at(&t, from - r.start)
+            });
+            vi.want = Some(want);
+            let t = text::text(buf, target);
+            (
+                content(buf, target).start + byte_covering(&t, want),
+                Kind::Linewise,
+            )
+        };
+        let result = match m {
+            Motion::Left => {
+                if from <= r.start {
+                    return None;
+                }
+                let mut at = from;
+                for _ in 0..n {
+                    match prev_in_line(buf, at) {
+                        Some(p) => at = p,
+                        None => break,
+                    }
+                }
+                (at, Kind::Exclusive)
+            }
+            Motion::Right => {
+                if from >= r.end {
+                    return None;
+                }
+                let mut at = from;
+                for _ in 0..n {
+                    if at >= r.end {
+                        break;
+                    }
+                    at = char_end(buf, at).min(r.end);
+                }
+                if !op && at >= r.end {
+                    at = prev_cell(buf, r.end).max(r.start);
+                    if at == from {
+                        return None;
+                    }
+                }
+                (at, Kind::Exclusive)
+            }
+            Motion::Up => {
+                if line == 0 {
+                    return None;
+                }
+                vertical(self, line.saturating_sub(n))
+            }
+            Motion::Down => {
+                if line == last {
+                    return None;
+                }
+                vertical(self, (line + n).min(last))
+            }
+            Motion::HalfPageDown | Motion::PageDown | Motion::HalfPageUp | Motion::PageUp => {
+                let page = host.visible_lines().len().max(2);
+                let step = match m {
+                    Motion::HalfPageDown | Motion::HalfPageUp => (page / 2).max(1),
+                    _ => page.saturating_sub(2).max(1),
+                } * n;
+                let down = matches!(m, Motion::HalfPageDown | Motion::PageDown);
+                if (down && line == last) || (!down && line == 0) {
+                    return None;
+                }
+                let t = if down {
+                    (line + step).min(last)
+                } else {
+                    line.saturating_sub(step)
+                };
+                vertical(self, t)
+            }
+            Motion::WordForward(big) => {
+                let mut t = text::word_forward(buf, from, big, n);
+                // 줄 끝 단어를 지울 때 다음 줄까지 지우지 않는다 (vim의 dw 규칙).
+                if op && t < buf.len() {
+                    let tl = line_of(buf, t);
+                    if tl > line && t == first_non_blank(buf, tl) {
+                        t = content(buf, tl - 1).end;
+                    }
+                }
+                if t == from {
+                    return None;
+                }
+                (t, Kind::Exclusive)
+            }
+            Motion::WordBack(big) => {
+                let t = text::word_back(buf, from, big, n);
+                if t == from {
+                    return None;
+                }
+                (t, Kind::Exclusive)
+            }
+            Motion::WordEnd(big) => (text::word_end(buf, from, big, n), Kind::Inclusive),
+            Motion::WordEndBack(big) => (text::word_end_back(buf, from, big, n), Kind::Inclusive),
+            Motion::LineStart => (r.start, Kind::Exclusive),
+            Motion::FirstNonBlank => (first_non_blank(buf, line), Kind::Exclusive),
+            Motion::LineEnd => {
+                self.want = Some(END);
+                let l = (line + n - 1).min(last);
+                (content(buf, l).end, Kind::Exclusive)
+            }
+            Motion::LastNonBlank => {
+                let l = (line + n - 1).min(last);
+                let c = content(buf, l);
+                let t = buf.slice(c.clone());
+                let trimmed = t.trim_end_matches([' ', '\t']).len();
+                (c.start + prev_byte_cell(&t, trimmed), Kind::Inclusive)
+            }
+            Motion::Column => {
+                let t = text::text(buf, line);
+                (r.start + byte_covering(&t, (n - 1) * CELL), Kind::Exclusive)
+            }
+            Motion::GotoLine | Motion::FirstLine => {
+                let default = if m == Motion::GotoLine { last } else { 0 };
+                let l = count.map_or(default, |c| c.saturating_sub(1)).min(last);
+                (first_non_blank(buf, l), Kind::Linewise)
+            }
+            Motion::Find(f, c) => {
+                sh.find = Some((f, c));
+                find_in_line(buf, from, f, c, n, false)?
+            }
+            Motion::RepeatFind(reverse) => {
+                let (f, c) = sh.find?;
+                let f = Find {
+                    forward: f.forward != reverse,
+                    till: f.till,
+                };
+                find_in_line(buf, from, f, c, n, true)?
+            }
+            Motion::MatchPair => {
+                let t = buf.slice(from..r.end);
+                let k = t.bytes().position(|b| b"()[]{}".contains(&b))?;
+                (text::match_bracket(buf, from + k)?, Kind::Inclusive)
+            }
+            Motion::ParagraphForward => (text::paragraph_forward(buf, from, n), Kind::Exclusive),
+            Motion::ParagraphBack => (text::paragraph_back(buf, from, n), Kind::Exclusive),
+            Motion::ScreenTop | Motion::ScreenMiddle | Motion::ScreenBottom => {
+                let v = host.visible_lines();
+                let (top, bottom) = (
+                    v.start.min(last),
+                    v.end.saturating_sub(1).clamp(v.start, last).min(last),
+                );
+                let l = match m {
+                    Motion::ScreenTop => (top + n - 1).min(bottom),
+                    Motion::ScreenBottom => bottom.saturating_sub(n - 1).max(top),
+                    _ => top + (bottom - top) / 2,
+                };
+                (first_non_blank(buf, l), Kind::Linewise)
+            }
+            Motion::NextLineStart => {
+                if line == last {
+                    return None;
+                }
+                (first_non_blank(buf, (line + n).min(last)), Kind::Linewise)
+            }
+            Motion::PrevLineStart => {
+                if line == 0 {
+                    return None;
+                }
+                (first_non_blank(buf, line.saturating_sub(n)), Kind::Linewise)
+            }
+            Motion::SearchNext(reverse) => {
+                (self.search(sh, ed, from, reverse, n)?, Kind::Exclusive)
+            }
+            Motion::SearchWord(forward) => {
+                let (_, word) = text::keyword_at(buf, from)?;
+                sh.search = Some(Search {
+                    pattern: word,
+                    forward,
+                    whole: true,
+                });
+                (self.search(sh, ed, from, false, n)?, Kind::Exclusive)
+            }
+            Motion::Mark(c, exact) => {
+                let at = match c {
+                    '\'' | '`' => self.jump?,
+                    c if c.is_ascii_alphabetic() => *self.marks.get(&c.to_ascii_lowercase())?,
+                    _ => return None,
+                }
+                .min(buf.len());
+                let at = clamp_boundary(buf, at);
+                if exact {
+                    (at, Kind::Exclusive)
+                } else {
+                    (first_non_blank(buf, line_of(buf, at)), Kind::Linewise)
+                }
+            }
+        };
+        Some(result)
+    }
+
+    /// 찾기 (n N * # /). `reverse`면 마지막 찾기와 반대 방향.
+    fn search(
+        &mut self,
+        sh: &Shared,
+        ed: &Editor,
+        from: usize,
+        reverse: bool,
+        count: usize,
+    ) -> Option<usize> {
+        let buf = ed.buffer();
+        let Some(s) = sh.search.as_ref() else {
+            self.notify("찾을 말이 없습니다", true);
+            return None;
+        };
+        let forward = s.forward != reverse;
+        let o = &sh.options;
+        let case_sensitive =
+            !o.ignorecase || (o.smartcase && s.pattern.chars().any(char::is_uppercase));
+        let searcher = Searcher::new(&s.pattern, case_sensitive)?;
+        let len = searcher.needle_len();
+        let mut at = from;
+        let mut wrapped = false;
+        for _ in 0..count {
+            let first = None::<usize>;
+            let mut probe = at;
+            let mut first = first;
+            loop {
+                let m = if forward {
+                    searcher.find_next(buf, char_end(buf, probe).min(buf.len()))
+                } else {
+                    searcher.find_prev(buf, (probe + len - 1).min(buf.len()))
+                };
+                let Some(m) = m else {
+                    self.notify(format!("찾을 수 없음: {}", s.pattern), true);
+                    return None;
+                };
+                if (forward && m.start <= probe) || (!forward && m.start >= probe) {
+                    wrapped = true;
+                }
+                if !s.whole || is_whole_word(buf, &m) {
+                    at = m.start;
+                    break;
+                }
+                if first == Some(m.start) {
+                    self.notify(format!("찾을 수 없음: {}", s.pattern), true);
+                    return None;
+                }
+                first.get_or_insert(m.start);
+                probe = m.start;
+            }
+        }
+        if wrapped {
+            let text = if forward {
+                "끝까지 찾아서 처음부터 계속합니다"
+            } else {
+                "처음까지 찾아서 끝부터 계속합니다"
+            };
+            self.notify(text, false);
+        }
+        Some(at)
+    }
+
+    // ---- 연산자 ----
+
+    #[allow(clippy::too_many_arguments)]
+    fn region(
+        &mut self,
+        sh: &mut Shared,
+        ed: &Editor,
+        host: &dyn Host,
+        op: Op,
+        target: Target,
+        count: Option<usize>,
+        from: usize,
+    ) -> Option<Region> {
+        let buf = ed.buffer();
+        let n = count.unwrap_or(1);
+        let line = line_of(buf, from);
+        match target {
+            Target::Lines => {
+                let last = last_line(buf);
+                if line + n - 1 > last && n > 1 && line == last {
+                    return None;
+                }
+                Some(Region::Lines(line, (line + n - 1).min(last)))
+            }
+            Target::Object(obj) => self.object(ed, obj, n, from),
+            Target::Motion(m) => {
+                // cw는 ce처럼 (공백 위가 아니면).
+                if op == Op::Change
+                    && let Motion::WordForward(big) = m
+                {
+                    let w = text::Walker::new(buf, from, big);
+                    let c = w.class();
+                    if !matches!(c, text::Class::Space | text::Class::Empty) {
+                        let end = if w.peek_next() == Some(c) {
+                            text::word_end(buf, from, big, n)
+                        } else if n == 1 {
+                            from
+                        } else {
+                            text::word_end(buf, from, big, n - 1)
+                        };
+                        return Some(Region::Chars(from..char_end_in_line(buf, end)));
+                    }
+                }
+                let (t, kind) = self.target(sh, ed, host, m, count, from, true)?;
+                if is_jump(m) {
+                    self.jump = Some(from);
+                }
+                match kind {
+                    Kind::Linewise => {
+                        let tl = line_of(buf, t);
+                        Some(Region::Lines(line.min(tl), line.max(tl)))
+                    }
+                    Kind::Inclusive => {
+                        let (a, b) = (from.min(t), from.max(t));
+                        Some(Region::Chars(a..char_end_in_line(buf, b)))
+                    }
+                    Kind::Exclusive => {
+                        let (a, mut b) = (from.min(t), from.max(t));
+                        let (la, lb) = (line_of(buf, a), line_of(buf, b));
+                        // 끝이 다음 줄 맨 앞이면 앞 줄 끝까지 (vim 규칙),
+                        // 시작이 줄 첫 글자 앞이면 줄 단위로.
+                        if lb > la && b == buf.line_start(lb) {
+                            if a <= first_non_blank(buf, la) {
+                                return Some(Region::Lines(la, lb - 1));
+                            }
+                            b = content(buf, lb - 1).end;
+                        }
+                        Some(Region::Chars(a..b))
+                    }
+                }
+            }
+        }
+    }
+
+    fn object(&self, ed: &Editor, obj: Object, n: usize, at: usize) -> Option<Region> {
+        let buf = ed.buffer();
+        let range = match obj.kind {
+            ObjectKind::Word(big) => text::word_object(buf, at, big, obj.around)?,
+            ObjectKind::Quote(q) => text::quote_object(buf, at, q, obj.around)?,
+            ObjectKind::Bracket(o, c) => text::bracket_object(buf, at, o, c, obj.around, n)?,
+            ObjectKind::Paragraph => {
+                let (a, b) = text::paragraph_object(buf, at, obj.around, n);
+                return Some(Region::Lines(a, b));
+            }
+        };
+        Some(Region::Chars(range))
+    }
+
+    /// 지울 구간들 (앞에서 뒤).
+    fn ranges(ed: &Editor, region: &Region) -> Vec<Range<usize>> {
+        let buf = ed.buffer();
+        match region {
+            Region::Chars(r) => vec![r.clone()],
+            Region::Lines(a, b) => {
+                let last = last_line(buf);
+                let range = if *b < last {
+                    buf.line_start(*a)..buf.line_start(b + 1)
+                } else if *a > 0 {
+                    // 마지막 줄들을 지우면 앞 줄의 줄바꿈도 지운다.
+                    content(buf, a - 1).end..buf.len()
+                } else {
+                    0..buf.len()
+                };
+                vec![range]
+            }
+            Region::Block(rs) => rs.clone(),
+        }
+    }
+
+    fn region_text(ed: &Editor, region: &Region) -> (String, RegKind) {
+        let buf = ed.buffer();
+        match region {
+            Region::Chars(r) => (buf.slice(r.clone()).replace("\r\n", "\n"), RegKind::Char),
+            Region::Lines(a, b) => {
+                let mut t = String::new();
+                for l in *a..=*b {
+                    t.push_str(&text::text(buf, l));
+                    t.push('\n');
+                }
+                (t, RegKind::Line)
+            }
+            Region::Block(rs) => {
+                let lines: Vec<String> = rs.iter().map(|r| buf.slice(r.clone())).collect();
+                (lines.join("\n"), RegKind::Block)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply(
+        &mut self,
+        sh: &mut Shared,
+        ed: &mut Editor,
+        host: &mut dyn Host,
+        op: Op,
+        region: Region,
+        cmd: Command,
+        from: usize,
+    ) {
+        let buf = ed.buffer();
+        match op {
+            Op::Yank => {
+                let (t, kind) = Self::region_text(ed, &region);
+                self.write_register(sh, host, cmd.register, t, kind, false);
+                let at = match &region {
+                    Region::Chars(r) => r.start,
+                    Region::Lines(a, _) if *a < line_of(buf, from) => first_non_blank(buf, *a),
+                    Region::Lines(..) => from,
+                    Region::Block(rs) => rs.first().map_or(from, |r| r.start),
+                };
+                ed.set_cursor(at, false);
+            }
+            Op::Delete => {
+                let (t, kind) = Self::region_text(ed, &region);
+                self.write_register(sh, host, cmd.register, t, kind, true);
+                let ranges = Self::ranges(ed, &region);
+                let edits: Vec<(Range<usize>, &str)> =
+                    ranges.iter().map(|r| (r.clone(), "")).collect();
+                ed.replace_ranges(&edits);
+                let start = ranges.first().map_or(from, |r| r.start);
+                let buf = ed.buffer();
+                let at = match region {
+                    Region::Lines(..) => first_non_blank(buf, line_of(buf, start.min(buf.len()))),
+                    _ => start.min(buf.len()),
+                };
+                ed.set_cursor(at, false);
+                self.record(sh, cmd);
+            }
+            Op::Change => {
+                let (t, kind) = Self::region_text(ed, &region);
+                self.write_register(sh, host, cmd.register, t, kind, true);
+                let lines = match &region {
+                    Region::Lines(a, b) => {
+                        Some((indent_of(buf, *a), buf.line_start(*a)..content(buf, *b).end))
+                    }
+                    _ => None,
+                };
+                ed.begin_group();
+                match &region {
+                    Region::Lines(..) => {
+                        let (indent, range) = lines.expect("줄 단위");
+                        ed.replace_ranges(&[(range, &indent)]);
+                    }
+                    _ => {
+                        let ranges = Self::ranges(ed, &region);
+                        let edits: Vec<(Range<usize>, &str)> =
+                            ranges.iter().map(|r| (r.clone(), "")).collect();
+                        if !edits.iter().all(|(r, _)| r.is_empty()) {
+                            ed.replace_ranges(&edits);
+                        } else {
+                            let heads: Vec<usize> = ranges.iter().map(|r| r.start).collect();
+                            ed.set_cursors(&heads, 0);
+                        }
+                    }
+                }
+                let repeat = (!matches!(self.mode, Mode::Visual(_))).then_some(cmd);
+                self.begin_insert(ed, 1, None, repeat);
+            }
+            Op::Indent | Op::Outdent => {
+                let (a, b) = match &region {
+                    Region::Chars(r) => (
+                        line_of(buf, r.start),
+                        line_of(buf, r.end.max(r.start + 1) - 1),
+                    ),
+                    Region::Lines(a, b) => (*a, *b),
+                    Region::Block(rs) => (
+                        line_of(buf, rs.first().map_or(from, |r| r.start)),
+                        line_of(buf, rs.last().map_or(from, |r| r.start)),
+                    ),
+                };
+                let times = match region {
+                    Region::Lines(..) if matches!(self.mode, Mode::Visual(_)) => cmd.count(),
+                    _ if cmd.count.is_some() && matches!(region, Region::Block(_)) => cmd.count(),
+                    _ => 1,
+                };
+                self.shift_lines(sh, ed, a, b, op == Op::Indent, times);
+                ed.set_cursor(first_non_blank(ed.buffer(), a), false);
+                self.record(sh, cmd);
+            }
+            Op::ToggleCase | Op::Lower | Op::Upper => {
+                let ranges = Self::ranges(ed, &region);
+                let texts: Vec<String> = ranges
+                    .iter()
+                    .map(|r| {
+                        let t = buf.slice(r.clone());
+                        match op {
+                            Op::Lower => t.to_lowercase(),
+                            Op::Upper => t.to_uppercase(),
+                            _ => toggle_case(&t),
+                        }
+                    })
+                    .collect();
+                let edits: Vec<(Range<usize>, &str)> = ranges
+                    .iter()
+                    .zip(&texts)
+                    .map(|(r, t)| (r.clone(), t.as_str()))
+                    .collect();
+                let start = ranges.first().map_or(from, |r| r.start);
+                ed.replace_ranges(&edits);
+                let at = match region {
+                    Region::Lines(a, _) => ed.buffer().line_start(a).max(start.min(from)),
+                    _ => start,
+                };
+                ed.set_cursor(at.min(ed.buffer().len()), false);
+                self.record(sh, cmd);
+            }
+        }
+    }
+
+    fn shift_lines(
+        &self,
+        sh: &Shared,
+        ed: &mut Editor,
+        a: usize,
+        b: usize,
+        indent: bool,
+        times: usize,
+    ) {
+        let buf = ed.buffer();
+        let o = &sh.options;
+        let unit = if o.expandtab {
+            " ".repeat(o.shiftwidth)
+        } else {
+            "\t".to_string()
+        };
+        let unit = unit.repeat(times);
+        let width = o.shiftwidth * times;
+        let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+        for l in a..=b {
+            let r = content(buf, l);
+            if r.is_empty() {
+                continue;
+            }
+            if indent {
+                edits.push((r.start..r.start, unit.clone()));
+            } else {
+                // 앞 공백에서 shiftwidth 칸만큼 지운다 (탭은 탭 너비만큼).
+                let t = buf.slice(r.clone());
+                let mut cols = 0;
+                let mut bytes = 0;
+                for ch in t.chars() {
+                    let w = match ch {
+                        ' ' => 1,
+                        '\t' => {
+                            crate::text::layout::TAB_WIDTH - cols % crate::text::layout::TAB_WIDTH
+                        }
+                        _ => break,
+                    };
+                    if cols + w > width && cols > 0 {
+                        break;
+                    }
+                    cols += w;
+                    bytes += 1;
+                    if cols >= width {
+                        break;
+                    }
+                }
+                if bytes > 0 {
+                    edits.push((r.start..r.start + bytes, String::new()));
+                }
+            }
+        }
+        let edits: Vec<(Range<usize>, &str)> =
+            edits.iter().map(|(r, t)| (r.clone(), t.as_str())).collect();
+        ed.replace_ranges(&edits);
+    }
+
+    fn write_register(
+        &self,
+        sh: &mut Shared,
+        host: &mut dyn Host,
+        name: Option<char>,
+        text: String,
+        kind: RegKind,
+        delete: bool,
+    ) {
+        let reg = Register { text, kind };
+        match name {
+            Some('_') => return,
+            Some(c @ 'a'..='z') => {
+                sh.registers.insert(c, reg.clone());
+            }
+            Some(c @ 'A'..='Z') => {
+                let lower = c.to_ascii_lowercase();
+                let entry = sh.registers.entry(lower).or_insert(Register {
+                    text: String::new(),
+                    kind: reg.kind,
+                });
+                if (entry.kind == RegKind::Line || reg.kind == RegKind::Line)
+                    && !entry.text.is_empty()
+                    && !entry.text.ends_with('\n')
+                {
+                    entry.text.push('\n');
+                }
+                entry.text.push_str(&reg.text);
+                if reg.kind == RegKind::Line {
+                    entry.kind = RegKind::Line;
+                }
+                let merged = entry.clone();
+                sh.registers.insert('"', merged);
+                return;
+            }
+            Some('+' | '*') => host.set_clipboard(&reg.text),
+            Some('"') | None => {
+                if delete {
+                    if reg.kind == RegKind::Line || reg.text.contains('\n') {
+                        for i in (1..9).rev() {
+                            let from = char::from(b'0' + i);
+                            let to = char::from(b'0' + i + 1);
+                            if let Some(r) = sh.registers.remove(&from) {
+                                sh.registers.insert(to, r);
+                            }
+                        }
+                        sh.registers.insert('1', reg.clone());
+                    } else {
+                        sh.registers.insert('-', reg.clone());
+                    }
+                } else {
+                    sh.registers.insert('0', reg.clone());
+                }
+                if sh.options.clipboard {
+                    host.set_clipboard(&reg.text);
+                }
+            }
+            Some(_) => {}
+        }
+        sh.registers.insert('"', reg);
+    }
+
+    fn read_register(
+        &self,
+        sh: &Shared,
+        host: &mut dyn Host,
+        name: Option<char>,
+    ) -> Option<Register> {
+        let from_clipboard = |host: &mut dyn Host| {
+            let text = host.clipboard()?.replace("\r\n", "\n");
+            if let Some(r) = sh.registers.get(&'"')
+                && r.text == text
+            {
+                return Some(r.clone());
+            }
+            let kind = if text.ends_with('\n') {
+                RegKind::Line
+            } else {
+                RegKind::Char
+            };
+            Some(Register { text, kind })
+        };
+        match name.unwrap_or('"') {
+            '+' | '*' => from_clipboard(host),
+            '"' if sh.options.clipboard => from_clipboard(host),
+            '.' => Some(Register {
+                text: sh.last_insert.clone(),
+                kind: RegKind::Char,
+            }),
+            '/' => sh.search.as_ref().map(|s| Register {
+                text: s.pattern.clone(),
+                kind: RegKind::Char,
+            }),
+            c => sh.registers.get(&c.to_ascii_lowercase()).cloned(),
+        }
+        .filter(|r| !r.text.is_empty())
+    }
+
+    fn put(
+        &mut self,
+        sh: &mut Shared,
+        ed: &mut Editor,
+        host: &mut dyn Host,
+        cmd: Command,
+        before: bool,
+        cur: usize,
+    ) -> Effect {
+        let Some(reg) = self.read_register(sh, host, cmd.register) else {
+            self.notify("레지스터가 비어 있습니다", true);
+            return Effect::Beep;
+        };
+        let n = cmd.count();
+        let nl = ed.newline();
+        // 비주얼: 선택을 지우고 그 자리에 넣는다.
+        if let Mode::Visual(kind) = self.mode {
+            let region = self.visual_region(ed, kind, false, false);
+            let (old, old_kind) = Self::region_text(ed, &region);
+            let ranges = Self::ranges(ed, &region);
+            self.exit_visual();
+            let range = ranges[0].start..ranges.last().map_or(0, |r| r.end);
+            let lines_region = matches!(region, Region::Lines(..));
+            let mut t = reg.text.repeat(n);
+            if reg.kind == RegKind::Line && !lines_region {
+                t = format!("\n{t}");
+            } else if reg.kind != RegKind::Line && lines_region {
+                t.push('\n');
+            }
+            let t = t.replace('\n', nl);
+            ed.begin_group();
+            let range = if lines_region {
+                let buf = ed.buffer();
+                let (a, b) = match region {
+                    Region::Lines(a, b) => (a, b),
+                    _ => unreachable!(),
+                };
+                let end = if b < last_line(buf) {
+                    buf.line_start(b + 1)
+                } else {
+                    buf.len()
+                };
+                if b == last_line(buf) && t.ends_with(nl) {
+                    let t = t.trim_end_matches(nl).to_string();
+                    ed.replace_ranges(&[(buf.line_start(a)..end, &t)]);
+                    ed.end_group();
+                    let at = first_non_blank(ed.buffer(), a);
+                    ed.set_cursor(at, false);
+                    self.write_register(sh, host, None, old, old_kind, true);
+                    return Effect::None;
+                }
+                buf.line_start(a)..end
+            } else {
+                range
+            };
+            ed.replace_ranges(&[(range.clone(), &t)]);
+            ed.end_group();
+            let at = if reg.kind == RegKind::Line {
+                let buf = ed.buffer();
+                let l = line_of(buf, range.start) + usize::from(!lines_region);
+                first_non_blank(buf, l.min(last_line(buf)))
+            } else {
+                prev_in_line(ed.buffer(), range.start + t.len()).unwrap_or(range.start)
+            };
+            ed.set_cursor(at, false);
+            self.write_register(sh, host, None, old, old_kind, true);
+            return Effect::None;
+        }
+        let buf = ed.buffer();
+        let line = line_of(buf, cur);
+        match reg.kind {
+            RegKind::Char => {
+                let t = reg.text.repeat(n).replace('\n', nl);
+                let at = if before {
+                    cur
+                } else {
+                    char_end_in_line(buf, cur)
+                };
+                ed.replace_ranges(&[(at..at, &t)]);
+                let end = at + t.len();
+                let cursor = if t.contains(nl) {
+                    at
+                } else {
+                    prev_in_line(ed.buffer(), end).unwrap_or(at)
+                };
+                ed.set_cursor(cursor, false);
+            }
+            RegKind::Line => {
+                let t = reg.text.repeat(n).replace('\n', nl);
+                let last = last_line(buf);
+                let (at, t, first) = if before {
+                    (buf.line_start(line), t, line)
+                } else if line < last {
+                    (buf.line_start(line + 1), t, line + 1)
+                } else {
+                    let body = t.strip_suffix(nl).unwrap_or(&t);
+                    (buf.len(), format!("{nl}{body}"), line + 1)
+                };
+                ed.replace_ranges(&[(at..at, &t)]);
+                let at = first_non_blank(ed.buffer(), first.min(last_line(ed.buffer())));
+                ed.set_cursor(at, false);
+            }
+            RegKind::Block => {
+                let t = text::text(buf, line);
+                let start = content(buf, line).start;
+                let mut col = position_at(&t, cur - start);
+                if !before && cur < content(buf, line).end {
+                    col = position_at(&t, char_end_in_line(buf, cur) - start);
+                }
+                let last = last_line(buf);
+                let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+                let mut tail = String::new();
+                for (i, piece) in reg.text.split('\n').enumerate() {
+                    let piece = piece.repeat(n);
+                    let l = line + i;
+                    if l <= last {
+                        let lt = text::text(buf, l);
+                        let ls = content(buf, l).start;
+                        let width = position_at(&lt, lt.len());
+                        if width < col {
+                            let pad = " ".repeat((col - width).div_ceil(CELL));
+                            edits.push((ls + lt.len()..ls + lt.len(), format!("{pad}{piece}")));
+                        } else {
+                            let b = byte_covering_exact(&lt, col);
+                            edits.push((ls + b..ls + b, piece));
+                        }
+                    } else {
+                        tail.push_str(nl);
+                        tail.push_str(&" ".repeat(col / CELL));
+                        tail.push_str(&piece);
+                    }
+                }
+                if !tail.is_empty() {
+                    edits.push((buf.len()..buf.len(), tail));
+                }
+                let first = edits.first().map_or(cur, |(r, _)| r.start);
+                let edits: Vec<(Range<usize>, &str)> =
+                    edits.iter().map(|(r, t)| (r.clone(), t.as_str())).collect();
+                ed.replace_ranges(&edits);
+                ed.set_cursor(first, false);
+            }
+        }
+        self.record(sh, cmd);
+        Effect::None
+    }
+
+    fn replace_chars(
+        &mut self,
+        sh: &mut Shared,
+        ed: &mut Editor,
+        cmd: Command,
+        c: char,
+        cur: usize,
+    ) -> Effect {
+        let buf = ed.buffer();
+        if let Mode::Visual(kind) = self.mode {
+            let region = self.visual_region(ed, kind, false, false);
+            let ranges = Self::ranges(ed, &region);
+            let texts: Vec<String> = ranges
+                .iter()
+                .map(|r| {
+                    buf.slice(r.clone())
+                        .split('\n')
+                        .map(|line| {
+                            let cr = line.ends_with('\r');
+                            let body = line.strip_suffix('\r').unwrap_or(line);
+                            let mut s: String = clusters(body).map(|_| c).collect();
+                            if cr {
+                                s.push('\r');
+                            }
+                            s
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .collect();
+            let edits: Vec<(Range<usize>, &str)> = ranges
+                .iter()
+                .zip(&texts)
+                .map(|(r, t)| (r.clone(), t.as_str()))
+                .collect();
+            let start = ranges.first().map_or(cur, |r| r.start);
+            self.exit_visual();
+            ed.replace_ranges(&edits);
+            ed.set_cursor(start, false);
+            return Effect::None;
+        }
+        let r = content(buf, line_of(buf, cur));
+        let n = cmd.count();
+        let mut b = cur;
+        for _ in 0..n {
+            if b >= r.end {
+                return Effect::Beep;
+            }
+            b = char_end(buf, b).min(r.end);
+        }
+        if c == '\n' {
+            let nl = ed.newline();
+            ed.replace_ranges(&[(cur..b, nl)]);
+            ed.set_cursor(cur + nl.len(), false);
+        } else {
+            let t: String = std::iter::repeat_n(c, n).collect();
+            ed.replace_ranges(&[(cur..b, &t)]);
+            let end = cur + t.len();
+            ed.set_cursor(prev_in_line(ed.buffer(), end).unwrap_or(cur), false);
+        }
+        self.record(sh, cmd);
+        Effect::None
+    }
+
+    fn join(
+        &mut self,
+        sh: &mut Shared,
+        ed: &mut Editor,
+        cmd: Command,
+        line: usize,
+        count: usize,
+        spaces: bool,
+    ) -> Effect {
+        let buf = ed.buffer();
+        let last = last_line(buf);
+        if line >= last {
+            return Effect::Beep;
+        }
+        let end = (line + count - 1).min(last);
+        let mut edits: Vec<(Range<usize>, &str)> = Vec::new();
+        for l in line..end {
+            let a = content(buf, l).end;
+            if spaces {
+                let fnb = first_non_blank(buf, l + 1);
+                let next = content(buf, l + 1);
+                let cur_text = text::text(buf, l);
+                let next_starts_paren = buf.byte_at(fnb) == Some(b')');
+                let space = if fnb >= next.end
+                    || cur_text.ends_with([' ', '\t'])
+                    || cur_text.is_empty()
+                    || next_starts_paren
+                {
+                    ""
+                } else {
+                    " "
+                };
+                edits.push((a..fnb, space));
+            } else {
+                edits.push((a..buf.line_start(l + 1), ""));
+            }
+        }
+        let last_space = edits.last().map_or("", |e| e.1);
+        ed.replace_ranges(&edits);
+        let head = ed.selections().last().map_or(0, |s| s.head);
+        let at = head - last_space.len();
+        ed.set_cursor(clamp_normal(ed.buffer(), at), false);
+        if !matches!(self.mode, Mode::Visual(_)) {
+            self.record(sh, cmd);
+        }
+        Effect::None
+    }
+
+    fn insert_at(&mut self, ed: &mut Editor, cmd: Command, at: InsertAt, cur: usize) {
+        ed.begin_group();
+        let buf = ed.buffer();
+        let line = line_of(buf, cur);
+        let n = cmd.count();
+        let repeat = Some(cmd);
+        match at {
+            InsertAt::Cursor => {}
+            InsertAt::After => {
+                let heads: Vec<usize> = ed
+                    .selections()
+                    .iter()
+                    .map(|s| char_end_in_line(buf, s.head))
+                    .collect();
+                let primary = ed.primary();
+                ed.set_cursors(&heads, primary);
+            }
+            InsertAt::LineStart => ed.set_cursor(first_non_blank(buf, line), false),
+            InsertAt::LineEnd => ed.set_cursor(content(buf, line).end, false),
+            InsertAt::Below | InsertAt::Above => {
+                let indent = indent_of(buf, line);
+                let nl = ed.newline();
+                if at == InsertAt::Below {
+                    let end = content(buf, line).end;
+                    let t = format!("{nl}{indent}");
+                    ed.replace_ranges(&[(end..end, &t)]);
+                    self.begin_insert(ed, n, Some(t), repeat);
+                } else {
+                    let start = buf.line_start(line);
+                    let t = format!("{indent}{nl}");
+                    ed.replace_ranges(&[(start..start, &t)]);
+                    ed.set_cursor(start + indent.len(), false);
+                    self.begin_insert(ed, n, Some(format!("{nl}{indent}")), repeat);
+                }
+                return;
+            }
+        }
+        self.begin_insert(ed, n, None, repeat);
+    }
+
+    // ---- 비주얼 ----
+
+    fn exit_visual(&mut self) {
+        if let Mode::Visual(kind) = self.mode {
+            self.last_visual = Some((kind, self.visual.0, self.visual.1));
+        }
+        self.mode = Mode::Normal;
+    }
+
+    fn visual_lines(&self, ed: &Editor) -> (usize, usize) {
+        let buf = ed.buffer();
+        let (a, b) = (line_of(buf, self.visual.0), line_of(buf, self.visual.1));
+        (a.min(b), a.max(b))
+    }
+
+    /// 비주얼 선택의 구간. `to_eol`: 블록을 줄 끝까지, `lines`: 줄 단위로.
+    fn visual_region(&self, ed: &Editor, kind: VisualKind, to_eol: bool, lines: bool) -> Region {
+        let buf = ed.buffer();
+        let (a, h) = self.visual;
+        let (lo, hi) = (a.min(h), a.max(h));
+        match kind {
+            _ if lines && !(kind == VisualKind::Block && to_eol) => {
+                let (la, lb) = self.visual_lines(ed);
+                Region::Lines(la, lb)
+            }
+            VisualKind::Char => Region::Chars(lo..char_end(buf, hi).min(buf.len())),
+            VisualKind::Line => {
+                let (la, lb) = self.visual_lines(ed);
+                Region::Lines(la, lb)
+            }
+            VisualKind::Block => Region::Block(self.block_ranges(ed, to_eol)),
+        }
+    }
+
+    /// 비주얼 블록의 줄마다 구간 (넓은 글자가 걸치면 통째로).
+    fn block_ranges(&self, ed: &Editor, to_eol: bool) -> Vec<Range<usize>> {
+        let buf = ed.buffer();
+        let (a, h) = self.visual;
+        let col = |off: usize| {
+            let l = line_of(buf, off);
+            let c = content(buf, l);
+            let t = buf.slice(c.clone());
+            let x = position_at(&t, off - c.start);
+            let w = clusters(&t[off - c.start..])
+                .next()
+                .map_or(CELL, |(_, _, _, w)| w.max(1));
+            (x, x + w)
+        };
+        let (ax, aw) = col(a);
+        let (hx, hw) = col(h);
+        let left = ax.min(hx);
+        let right = aw.max(hw);
+        let dollar = to_eol || self.want == Some(END);
+        let (la, lb) = self.visual_lines(ed);
+        let mut out = Vec::with_capacity(lb - la + 1);
+        buf.for_each_line(la..lb + 1, |start, t| {
+            let t = t.strip_suffix('\r').unwrap_or(t);
+            let mut s = None;
+            let mut e = 0;
+            for (cs, ce, x, w) in clusters(t) {
+                if s.is_none() && x + w.max(1) > left {
+                    s = Some(cs);
+                }
+                if x < right || dollar {
+                    e = ce;
+                } else {
+                    break;
+                }
+            }
+            let s = s.unwrap_or(t.len());
+            let e = if dollar { t.len() } else { e.max(s) };
+            out.push(start + s..start + e);
+        });
+        out
+    }
+
+    fn show_visual(&self, ed: &mut Editor) {
+        let Mode::Visual(kind) = self.mode else {
+            return;
+        };
+        let buf = ed.buffer();
+        let (a, h) = self.visual;
+        match kind {
+            VisualKind::Char => {
+                if h >= a {
+                    ed.select(a, char_end(buf, h).min(buf.len()));
+                } else {
+                    ed.select(char_end(buf, a).min(buf.len()), h);
+                }
+            }
+            VisualKind::Line => {
+                let (la, lh) = (line_of(buf, a), line_of(buf, h));
+                let end = |l: usize| {
+                    if l < last_line(buf) {
+                        buf.line_start(l + 1)
+                    } else {
+                        buf.len()
+                    }
+                };
+                if lh >= la {
+                    ed.select(buf.line_start(la), end(lh));
+                } else {
+                    ed.select(end(la), buf.line_start(lh));
+                }
+            }
+            VisualKind::Block => {
+                let ranges = self.block_ranges(ed, false);
+                let up = line_of(buf, h) < line_of(buf, a);
+                let sels: Vec<(usize, usize)> = ranges.iter().map(|r| (r.start, r.end)).collect();
+                let primary = if up { 0 } else { sels.len() - 1 };
+                ed.set_selections(&sels, primary);
+            }
+        }
+    }
+
+    fn visual_insert(&mut self, ed: &mut Editor, append: bool) -> Effect {
+        let Mode::Visual(kind) = self.mode else {
+            return Effect::Beep;
+        };
+        let (lo, hi) = (
+            self.visual.0.min(self.visual.1),
+            self.visual.0.max(self.visual.1),
+        );
+        ed.begin_group();
+        let buf = ed.buffer();
+        match kind {
+            VisualKind::Block => {
+                let ranges = self.block_ranges(ed, false);
+                let dollar = self.want == Some(END);
+                let (a, h) = self.visual;
+                let right = {
+                    let c = |off: usize| {
+                        let l = line_of(buf, off);
+                        let cs = content(buf, l);
+                        let t = buf.slice(cs.clone());
+                        let x = position_at(&t, off - cs.start);
+                        x + clusters(&t[off - cs.start..])
+                            .next()
+                            .map_or(CELL, |(_, _, _, w)| w.max(1))
+                    };
+                    c(a).max(c(h))
+                };
+                self.exit_visual();
+                let (la, _) = (line_of(buf, ranges.first().map_or(lo, |r| r.start)), 0);
+                let mut heads = Vec::new();
+                let mut pads: Vec<(Range<usize>, String)> = Vec::new();
+                for (i, r) in ranges.iter().enumerate() {
+                    let l = la + i;
+                    let c = content(buf, l);
+                    if append {
+                        if dollar {
+                            heads.push(c.end);
+                        } else if r.end >= c.end {
+                            // 짧은 줄은 공백으로 채운다.
+                            let t = buf.slice(c.clone());
+                            let width = position_at(&t, t.len());
+                            if width < right {
+                                pads.push((
+                                    c.end..c.end,
+                                    " ".repeat((right - width).div_ceil(CELL)),
+                                ));
+                            }
+                            heads.push(c.end);
+                        } else {
+                            heads.push(r.end);
+                        }
+                    } else if !r.is_empty() || r.start < c.end {
+                        heads.push(r.start);
+                    }
+                }
+                if heads.is_empty() {
+                    ed.end_group();
+                    return Effect::Beep;
+                }
+                if !pads.is_empty() {
+                    // 채운 만큼 뒤 커서를 민다.
+                    let pad_edits: Vec<(Range<usize>, &str)> =
+                        pads.iter().map(|(r, t)| (r.clone(), t.as_str())).collect();
+                    let mut shifted = Vec::with_capacity(heads.len());
+                    let mut grown = 0;
+                    let mut p = 0;
+                    for h in &heads {
+                        while p < pads.len() && pads[p].0.start <= *h {
+                            grown += pads[p].1.len();
+                            p += 1;
+                        }
+                        shifted.push(h + grown);
+                    }
+                    ed.replace_ranges(&pad_edits);
+                    heads = shifted;
+                }
+                ed.set_cursors(&heads, 0);
+            }
+            _ => {
+                let at = if append {
+                    match kind {
+                        VisualKind::Line => content(buf, line_of(buf, hi)).end,
+                        _ => char_end_in_line(buf, hi),
+                    }
+                } else {
+                    match kind {
+                        VisualKind::Line => buf.line_start(line_of(buf, lo)),
+                        _ => lo,
+                    }
+                };
+                self.exit_visual();
+                ed.set_cursor(at, false);
+            }
+        }
+        self.begin_insert(ed, 1, None, None);
+        Effect::None
+    }
+}
+
+fn is_jump(m: Motion) -> bool {
+    matches!(
+        m,
+        Motion::GotoLine
+            | Motion::FirstLine
+            | Motion::MatchPair
+            | Motion::ParagraphForward
+            | Motion::ParagraphBack
+            | Motion::ScreenTop
+            | Motion::ScreenMiddle
+            | Motion::ScreenBottom
+            | Motion::SearchNext(_)
+            | Motion::SearchWord(_)
+            | Motion::Mark(..)
+    )
+}
+
+/// 줄 안에서 `off` 글자의 끝 (줄 끝이면 그대로).
+fn char_end_in_line(buf: &crate::text::Buffer, off: usize) -> usize {
+    let r = content(buf, line_of(buf, off));
+    if off >= r.end {
+        off
+    } else {
+        char_end(buf, off).min(r.end)
+    }
+}
+
+/// `end` 앞 글자 묶음의 시작 (같은 줄, 줄 처음이면 그대로).
+fn prev_cell(buf: &crate::text::Buffer, end: usize) -> usize {
+    prev_in_line(buf, end).unwrap_or(end)
+}
+
+fn prev_byte_cell(text: &str, end: usize) -> usize {
+    clusters(&text[..end]).last().map_or(0, |(s, ..)| s)
+}
+
+fn clamp_boundary(buf: &crate::text::Buffer, mut at: usize) -> usize {
+    while at > 0 && !buf.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// 가로 위치 `want`를 덮는 글자의 시작 (줄 끝을 넘으면 마지막 글자).
+fn byte_covering(text: &str, want: usize) -> usize {
+    let mut last = 0;
+    for (s, _, x, w) in clusters(text) {
+        if x + w > want {
+            return s;
+        }
+        last = s;
+    }
+    last
+}
+
+/// 가로 위치 `want`에 넣을 자리: 그 위치에서 시작하거나 덮는 글자의 시작, 줄 끝이면 줄 끝.
+fn byte_covering_exact(text: &str, want: usize) -> usize {
+    for (s, _, x, w) in clusters(text) {
+        if x + w > want {
+            return s;
+        }
+    }
+    text.len()
+}
+
+fn find_in_line(
+    buf: &crate::text::Buffer,
+    from: usize,
+    f: Find,
+    c: char,
+    n: usize,
+    repeat: bool,
+) -> Option<(usize, Kind)> {
+    let line = line_of(buf, from);
+    let r = content(buf, line);
+    let t = buf.slice(r.clone());
+    let cells = text::cells(&t);
+    let i = text::cell_index(&cells, from - r.start);
+    let mut found = 0;
+    if f.forward {
+        let skip = if f.till && repeat { 2 } else { 1 };
+        for k in i + skip..cells.len() {
+            if cells[k].2 == c {
+                found += 1;
+                if found == n {
+                    let k = if f.till { k - 1 } else { k };
+                    return Some((r.start + cells[k].0, Kind::Inclusive));
+                }
+            }
+        }
+    } else {
+        let skip = if f.till && repeat { 2 } else { 1 };
+        for k in (0..i.saturating_sub(skip - 1)).rev() {
+            if k >= i {
+                continue;
+            }
+            if cells[k].2 == c {
+                found += 1;
+                if found == n {
+                    let k = if f.till { k + 1 } else { k };
+                    return Some((r.start + cells[k].0, Kind::Exclusive));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_whole_word(buf: &crate::text::Buffer, m: &Range<usize>) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let before = if m.start == 0 {
+        None
+    } else {
+        let a = clamp_boundary(buf, m.start.saturating_sub(4));
+        buf.slice(a..m.start).chars().next_back()
+    };
+    let after = {
+        let end = clamp_boundary(buf, (m.end + 4).min(buf.len()));
+        buf.slice(m.end..end.max(m.end)).chars().next()
+    };
+    !before.is_some_and(word) && !after.is_some_and(word)
+}
+
+fn toggle_case(t: &str) -> String {
+    t.chars()
+        .flat_map(|c| {
+            if c.is_lowercase() {
+                c.to_uppercase().collect::<Vec<_>>()
+            } else if c.is_uppercase() {
+                c.to_lowercase().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
+}
+
+fn key_name(k: Key) -> String {
+    match k {
+        Key::Char(c) => c.to_string(),
+        Key::Ctrl(c) => format!("^{}", c.to_ascii_uppercase()),
+        Key::Esc => "<Esc>".into(),
+        Key::Enter => "<CR>".into(),
+        Key::Backspace => "<BS>".into(),
+        Key::Tab => "<Tab>".into(),
+        Key::Delete => "<Del>".into(),
+        Key::Insert => "<Insert>".into(),
+        Key::Left => "<Left>".into(),
+        Key::Right => "<Right>".into(),
+        Key::Up => "<Up>".into(),
+        Key::Down => "<Down>".into(),
+        Key::Home => "<Home>".into(),
+        Key::End => "<End>".into(),
+        Key::PageUp => "<PageUp>".into(),
+        Key::PageDown => "<PageDown>".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests;

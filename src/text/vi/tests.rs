@@ -1,0 +1,459 @@
+use super::*;
+use crate::text::Buffer;
+
+struct FakeHost {
+    clip: Option<String>,
+}
+
+impl Host for FakeHost {
+    fn clipboard(&mut self) -> Option<String> {
+        self.clip.clone()
+    }
+    fn set_clipboard(&mut self, text: &str) {
+        self.clip = Some(text.to_string());
+    }
+    fn visible_lines(&self) -> Range<usize> {
+        0..10
+    }
+}
+
+/// "<Esc>", "<CR>", "<BS>", "<C-x>" 표기를 키로.
+fn keys(s: &str) -> Vec<Key> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        if c == '<'
+            && let Some(end) = rest.find('>')
+            && end > 1
+        {
+            let name = &rest[1..end];
+            let key = match name {
+                "Esc" => Some(Key::Esc),
+                "CR" => Some(Key::Enter),
+                "BS" => Some(Key::Backspace),
+                "Tab" => Some(Key::Tab),
+                n if n.starts_with("C-") && n.len() == 3 => {
+                    Some(Key::Ctrl(n.as_bytes()[2] as char))
+                }
+                _ => None,
+            };
+            if let Some(k) = key {
+                out.push(k);
+                rest = &rest[end + 1..];
+                continue;
+            }
+        }
+        out.push(Key::Char(c));
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+struct T {
+    vi: Vi,
+    sh: Shared,
+    ed: Editor,
+    host: FakeHost,
+}
+
+impl T {
+    fn new(text: &str) -> Self {
+        let mut t = T {
+            vi: Vi::new(),
+            sh: Shared::default(),
+            ed: Editor::new(Buffer::from_bytes(text.as_bytes().to_vec())),
+            host: FakeHost { clip: None },
+        };
+        t.vi.sync(&mut t.ed);
+        t
+    }
+
+    fn feed(&mut self, s: &str) -> Effect {
+        let mut last = Effect::None;
+        for k in keys(s) {
+            let e = self.vi.key(&mut self.sh, &mut self.ed, &mut self.host, k);
+            if e != Effect::None {
+                last = e;
+            }
+        }
+        last
+    }
+
+    /// 입력 모드에서 플랫폼이 하듯 글자를 넣는다.
+    fn typed(&mut self, s: &str) {
+        assert_eq!(self.vi.mode(), Mode::Insert);
+        self.ed.insert(s);
+    }
+
+    fn text(&self) -> String {
+        self.ed.buffer().text()
+    }
+
+    fn cur(&self) -> usize {
+        self.vi.cursor(&self.ed)
+    }
+}
+
+fn run(text: &str, k: &str) -> (String, usize) {
+    let mut t = T::new(text);
+    t.feed(k);
+    (t.text(), t.cur())
+}
+
+#[test]
+fn basic_motions() {
+    let mut t = T::new("hello world\nfoo bar\n\nlast line");
+    t.feed("w");
+    assert_eq!(t.cur(), 6);
+    t.feed("$");
+    assert_eq!(t.cur(), 10); // 마지막 글자 위
+    t.feed("j");
+    assert_eq!(t.cur(), 18); // "foo bar"의 r ($는 줄 끝을 따라간다)
+    t.feed("0");
+    assert_eq!(t.cur(), 12);
+    t.feed("l");
+    assert_eq!(t.cur(), 13);
+    t.feed("G");
+    assert_eq!(t.cur(), 21);
+    t.feed("gg");
+    assert_eq!(t.cur(), 0);
+    t.feed("3G");
+    assert_eq!(t.cur(), 20); // 빈 줄
+    t.feed("k");
+    assert_eq!(t.cur(), 12); // G는 줄 첫 글자 칸을 기억한다
+    t.feed("fa");
+    assert_eq!(t.cur(), 17);
+    t.feed("F ");
+    assert_eq!(t.cur(), 15);
+    t.feed("^");
+    assert_eq!(t.cur(), 12);
+    t.feed("}");
+    assert_eq!(t.cur(), 20);
+    // 못 움직이면 삑
+    t.feed("gg");
+    assert_eq!(t.feed("k"), Effect::Beep);
+    assert_eq!(t.feed("h"), Effect::Beep);
+}
+
+#[test]
+fn delete_change_yank_put() {
+    assert_eq!(run("one two three", "dw"), ("two three".into(), 0));
+    assert_eq!(run("one two three", "wdw"), ("one three".into(), 4));
+    assert_eq!(run("one two\nthree", "wdw"), ("one \nthree".into(), 3));
+    assert_eq!(run("one two three", "d2w"), ("three".into(), 0));
+    assert_eq!(run("one two three", "2dw"), ("three".into(), 0));
+    assert_eq!(run("one two three", "de"), (" two three".into(), 0));
+    assert_eq!(run("one two three", "wd$"), ("one ".into(), 3));
+    assert_eq!(run("one two three", "wD"), ("one ".into(), 3));
+    assert_eq!(run("abc", "x"), ("bc".into(), 0));
+    assert_eq!(run("abc", "$x"), ("ab".into(), 1));
+    assert_eq!(run("abc", "3x"), ("".into(), 0));
+    assert_eq!(run("abc", "$X"), ("ac".into(), 1));
+    assert_eq!(run("a\nb\nc", "dd"), ("b\nc".into(), 0));
+    assert_eq!(run("a\nb\nc", "jdd"), ("a\nc".into(), 2));
+    assert_eq!(run("a\nb\nc", "Gdd"), ("a\nb".into(), 2));
+    assert_eq!(run("a\nb\nc", "2dd"), ("c".into(), 0));
+    assert_eq!(run("a\nb\nc", "dj"), ("c".into(), 0));
+    assert_eq!(run("a\nb\nc", "jdk"), ("c".into(), 0));
+    assert_eq!(run("  a\nb", "jdk"), ("".into(), 0));
+    assert_eq!(run("a\nb\nc", "ddp"), ("b\na\nc".into(), 2));
+    assert_eq!(run("a\nb\nc", "yyP"), ("a\na\nb\nc".into(), 0));
+    assert_eq!(run("a\nb", "jyyp"), ("a\nb\nb".into(), 4));
+    assert_eq!(run("abc", "xp"), ("bac".into(), 1));
+    assert_eq!(run("abc def", "yiwP"), ("abcabc def".into(), 2));
+    assert_eq!(run("abc def", "yw$p"), ("abc defabc ".into(), 10));
+    assert_eq!(run("abc", "yl3p"), ("aaaabc".into(), 3));
+    assert_eq!(run("foo(a, b)", "f(ci(x<Esc>"), ("foo(x)".into(), 4));
+    assert_eq!(run("say \"hi\" ok", "di\""), ("say \"\" ok".into(), 5));
+    assert_eq!(run("say \"hi\" ok", "da\""), ("say ok".into(), 4));
+    assert_eq!(run("a b c", "wcwX<Esc>"), ("a X c".into(), 2));
+    assert_eq!(run("abc def", "cwX<Esc>"), ("X def".into(), 0));
+    assert_eq!(run("abc def", "$cwX<Esc>"), ("abc deX".into(), 6));
+    assert_eq!(run("  abc\ndef", "ccX<Esc>"), ("  X\ndef".into(), 2));
+    assert_eq!(run("abc def", "wCX<Esc>"), ("abc X".into(), 4));
+    assert_eq!(run("abc", "sX<Esc>"), ("Xbc".into(), 0));
+    assert_eq!(run("a\nb", "SX<Esc>"), ("X\nb".into(), 0));
+    assert_eq!(run("abc", "rx"), ("xbc".into(), 0));
+    assert_eq!(run("abc", "2rx"), ("xxc".into(), 1));
+    assert_eq!(run("abc", "4rx"), ("abc".into(), 0));
+    assert_eq!(run("aBc", "~~~"), ("AbC".into(), 2));
+    assert_eq!(run("abc def", "gUiw"), ("ABC def".into(), 0));
+    assert_eq!(run("ABC", "guu"), ("abc".into(), 0));
+    assert_eq!(run("a\n  b\nc", "J"), ("a b\nc".into(), 1));
+    assert_eq!(run("a\n  b\nc", "3J"), ("a b c".into(), 3));
+    assert_eq!(run("a\nb", "gJ"), ("ab".into(), 1));
+    assert_eq!(run("a\nb", ">>"), ("\ta\nb".into(), 1));
+    assert_eq!(run("\t\ta\nb", "<<"), ("\ta\nb".into(), 1));
+    assert_eq!(run("a\nb", "2>>"), ("\ta\n\tb".into(), 1));
+}
+
+#[test]
+fn insert_commands_and_repeat() {
+    let mut t = T::new("abc");
+    t.feed("i");
+    t.typed("X");
+    t.feed("<Esc>");
+    assert_eq!((t.text(), t.cur()), ("Xabc".into(), 0));
+    t.feed("A");
+    t.typed("!");
+    t.feed("<Esc>");
+    assert_eq!((t.text(), t.cur()), ("Xabc!".into(), 4));
+    t.feed("0.");
+    assert_eq!(t.text(), "Xabc!!");
+    t.feed("o");
+    t.typed("next");
+    t.feed("<Esc>");
+    assert_eq!(t.text(), "Xabc!!\nnext");
+    t.feed("u");
+    assert_eq!(t.text(), "Xabc!!");
+    t.feed("<C-r>");
+    assert_eq!(t.text(), "Xabc!!\nnext");
+    t.feed("O");
+    t.typed("above");
+    t.feed("<Esc>");
+    assert_eq!(t.text(), "Xabc!!\nabove\nnext");
+    // 3ix<Esc>
+    let mut t = T::new("");
+    t.feed("3i");
+    t.typed("ab");
+    t.feed("<Esc>");
+    assert_eq!(t.text(), "ababab");
+    // cw + . 은 한 단계씩 되돌린다
+    let mut t = T::new("one two three");
+    t.feed("cw");
+    t.typed("1");
+    t.feed("<Esc>w.");
+    assert_eq!(t.text(), "1 1 three");
+    t.feed("u");
+    assert_eq!(t.text(), "1 two three");
+    t.feed("u");
+    assert_eq!(t.text(), "one two three");
+    // dd 반복
+    let mut t = T::new("a\nb\nc\nd");
+    t.feed("dd..");
+    assert_eq!(t.text(), "d");
+    // x + 3.
+    let mut t = T::new("abcdef");
+    t.feed("x3.");
+    assert_eq!(t.text(), "ef");
+    // a 다음 글자 뒤
+    let mut t = T::new("ab");
+    t.feed("a");
+    t.typed("X");
+    t.feed("<Esc>");
+    assert_eq!(t.text(), "aXb");
+}
+
+#[test]
+fn visual_modes() {
+    assert_eq!(run("hello world", "vlld"), ("lo world".into(), 0));
+    assert_eq!(run("hello world", "wvey0P"), ("worldhello world".into(), 4));
+    assert_eq!(run("a\nb\nc", "Vjd"), ("c".into(), 0));
+    assert_eq!(run("a\nb\nc", "jVd"), ("a\nc".into(), 2));
+    assert_eq!(run("abc def", "viwc"), (" def".into(), 0)); // 지우고 입력 중
+    assert_eq!(run("abc\ndef\nghi", "l<C-v>jjld"), ("a\nd\ng".into(), 0));
+    assert_eq!(run("abc\ndef", "vjU"), ("ABC\nDef".into(), 0));
+    assert_eq!(run("abcd", "lvlrx"), ("axxd".into(), 1));
+    assert_eq!(run("a\nb\nc", "Vj>"), ("\ta\n\tb\nc".into(), 1));
+    assert_eq!(run("a\nb\nc", "VjJ"), ("a b\nc".into(), 1));
+    // 비주얼 붙이기: 선택을 바꾸고 지운 글자는 레지스터로
+    let mut t = T::new("one two");
+    t.feed("yiwwviwp");
+    assert_eq!(t.text(), "one one");
+    t.feed("0viwp");
+    assert_eq!(t.text(), "two one");
+    // gv 다시 고르기
+    let mut t = T::new("abc def");
+    t.feed("vl<Esc>gvd");
+    assert_eq!(t.text(), "c def");
+    // o 반대쪽
+    let mut t = T::new("abcdef");
+    t.feed("llvlohd");
+    assert_eq!(t.text(), "aef");
+    // Esc는 노멀로
+    let mut t = T::new("abc");
+    t.feed("vl<Esc>");
+    assert_eq!(t.vi.mode(), Mode::Normal);
+    assert!(!t.ed.has_selection());
+}
+
+#[test]
+fn visual_block_insert_append_and_change() {
+    let mut t = T::new("abc\ndef\nghi");
+    t.feed("l<C-v>jjI");
+    assert_eq!(t.ed.selections().len(), 3);
+    t.typed("-");
+    t.feed("<Esc>");
+    assert_eq!(t.text(), "a-bc\nd-ef\ng-hi");
+    assert_eq!(t.vi.mode(), Mode::Normal);
+    t.feed("u");
+    assert_eq!(t.text(), "abc\ndef\nghi");
+    // A: 짧은 줄은 공백으로 채운다
+    let mut t = T::new("abc\nd\nghi");
+    t.feed("l<C-v>jjlA");
+    t.typed("|");
+    t.feed("<Esc>");
+    assert_eq!(t.text(), "abc|\nd  |\nghi|");
+    // $A: 줄 끝마다
+    let mut t = T::new("ab\nabcd");
+    t.feed("<C-v>j$A");
+    t.typed(";");
+    t.feed("<Esc>");
+    assert_eq!(t.text(), "ab;\nabcd;");
+    // c: 블록을 지우고 줄마다 입력
+    let mut t = T::new("abc\ndef");
+    t.feed("l<C-v>jc");
+    t.typed("X");
+    t.feed("<Esc>");
+    assert_eq!(t.text(), "aXc\ndXf");
+    // 블록 복사·붙이기
+    let mut t = T::new("ab\ncd\nef");
+    t.feed("<C-v>jy$p");
+    assert_eq!(t.text(), "aba\ncdc\nef");
+    // 한글이 섞인 블록 (한글 한 글자 = 2칸)
+    let mut t = T::new("가나다\nabcdef");
+    t.feed("l<C-v>jd");
+    assert_eq!(t.text(), "가다\nabef");
+}
+
+#[test]
+fn registers_and_clipboard() {
+    let mut t = T::new("one two");
+    t.feed("\"ayiww\"byiw");
+    t.feed("0\"aP");
+    assert_eq!(t.text(), "oneone two");
+    t.feed("$\"bp");
+    assert_eq!(t.text(), "oneone twotwo");
+    // 대문자는 덧붙이기
+    let mut t = T::new("a b");
+    t.feed("\"xyl w\"Xyl $\"xp");
+    assert_eq!(t.text(), "a bab");
+    // 지운 줄은 1번, 복사는 0번
+    let mut t = T::new("a\nb\nc");
+    t.feed("yyjddj\"0p");
+    assert_eq!(t.text(), "a\nc\na");
+    t.feed("\"1p");
+    assert_eq!(t.text(), "a\nc\na\nb");
+    // _ 는 버린다
+    let mut t = T::new("a\nb");
+    t.feed("yyj\"_ddP");
+    assert_eq!(t.text(), "a\na");
+    // + 는 시스템 클립보드
+    let mut t = T::new("hi there");
+    t.feed("\"+yiw");
+    assert_eq!(t.host.clip.as_deref(), Some("hi"));
+    t.host.clip = Some("X\n".into());
+    t.feed("\"+p");
+    assert_eq!(t.text(), "hi there\nX");
+    // clipboard=unnamed
+    let mut t = T::new("abc");
+    t.feed(":set clipboard=unnamed<CR>");
+    assert!(t.sh.options.clipboard);
+    t.feed("yl");
+    assert_eq!(t.host.clip.as_deref(), Some("a"));
+    t.host.clip = Some("Z".into());
+    t.feed("p");
+    assert_eq!(t.text(), "aZbc");
+}
+
+#[test]
+fn search_and_ex_commands() {
+    let mut t = T::new("foo bar\nbaz foo\nfoobar");
+    t.feed("/foo<CR>");
+    assert_eq!(t.cur(), 12);
+    t.feed("n");
+    assert_eq!(t.cur(), 16);
+    t.feed("n");
+    assert_eq!(t.cur(), 0); // 처음으로 돌아감
+    assert!(t.vi.status().message.is_some());
+    t.feed("N");
+    assert_eq!(t.cur(), 16);
+    t.feed("gg*");
+    assert_eq!(t.cur(), 12); // 낱말 전체만 (foobar는 아님)
+    t.feed("n");
+    assert_eq!(t.cur(), 0);
+    t.feed("?bar<CR>");
+    assert_eq!(t.cur(), 19);
+    t.feed("/nothing<CR>");
+    assert_eq!(t.cur(), 19);
+    assert!(t.vi.status().message.unwrap().1);
+    t.feed(":2<CR>");
+    assert_eq!(t.cur(), 8);
+    assert_eq!(t.feed(":w<CR>"), Effect::Save);
+    assert_eq!(t.feed(":q!<CR>"), Effect::Close { force: true });
+    assert_eq!(t.feed(":wq<CR>"), Effect::SaveClose);
+    assert_eq!(t.feed("ZZ"), Effect::SaveClose);
+    assert_eq!(t.feed(":bogus<CR>"), Effect::Beep);
+    t.feed(":set ic<CR>/FOO<CR>");
+    assert!(t.sh.options.ignorecase);
+    // 명령줄 표시와 지우기
+    t.feed(":ab");
+    assert_eq!(t.vi.status().command.as_deref(), Some(":ab"));
+    t.vi.command_text("한");
+    assert_eq!(t.vi.status().command.as_deref(), Some(":ab한"));
+    t.feed("<BS><BS><BS><BS>");
+    assert_eq!(t.vi.mode(), Mode::Normal);
+}
+
+#[test]
+fn marks_counts_and_pending_keys() {
+    let mut t = T::new("a\nb\nc\nd");
+    t.feed("jjma");
+    t.feed("gg'a");
+    assert_eq!(t.cur(), 4);
+    t.feed("''");
+    assert_eq!(t.cur(), 0);
+    t.feed("2");
+    assert_eq!(t.vi.status().keys, "2");
+    t.feed("d");
+    assert_eq!(t.vi.status().keys, "2d");
+    t.feed("<Esc>");
+    assert_eq!(t.vi.status().keys, "");
+    assert_eq!(t.text(), "a\nb\nc\nd");
+    t.feed("d'a");
+    assert_eq!(t.text(), "d");
+}
+
+#[test]
+fn korean_and_crlf() {
+    // 한글 단어는 영문과 다른 단어
+    assert_eq!(run("한글abc 끝", "dw"), ("abc 끝".into(), 0));
+    assert_eq!(run("한글 끝", "x"), ("글 끝".into(), 0));
+    assert_eq!(run("한글", "$"), ("한글".into(), 3));
+    // 풀어 쓴 한글은 묶음째
+    let nfd = "\u{1112}\u{1161}\u{11AB}\u{1100}\u{1173}\u{11AF}";
+    assert_eq!(run(nfd, "x"), ("\u{1100}\u{1173}\u{11AF}".into(), 0));
+    assert_eq!(run(nfd, "l").1, 9);
+    // CRLF 문서: 줄 단위 복사·붙이기가 CRLF를 지킨다
+    assert_eq!(run("a\r\nb", "yyp"), ("a\r\na\r\nb".into(), 3));
+    assert_eq!(run("a\r\nb", "$"), ("a\r\nb".into(), 0));
+    assert_eq!(run("ab\r\ncd", "J"), ("ab cd".into(), 2));
+    assert_eq!(run("a\r\nb", "o"), ("a\r\n\r\nb".into(), 3));
+}
+
+#[test]
+fn undo_is_one_step_per_command() {
+    let mut t = T::new("abc");
+    t.feed("cw");
+    t.typed("x");
+    t.typed("y");
+    t.feed("<Esc>");
+    assert_eq!(t.text(), "xy");
+    t.feed("u");
+    assert_eq!(t.text(), "abc");
+    assert!(!t.ed.can_undo());
+}
+
+#[test]
+fn mouse_selection_becomes_visual() {
+    let mut t = T::new("hello world");
+    t.ed.select(0, 5);
+    t.vi.sync(&mut t.ed);
+    assert_eq!(t.vi.mode(), Mode::Visual(VisualKind::Char));
+    t.feed("d");
+    assert_eq!(t.text(), " world");
+    // 줄 끝 클릭은 마지막 글자로
+    t.ed.set_cursor(6, false);
+    t.vi.sync(&mut t.ed);
+    assert_eq!(t.cur(), 5);
+}

@@ -281,7 +281,8 @@ impl Buffer {
         (i, offset - self.piece_start(i).0)
     }
 
-    fn byte_at(&self, offset: usize) -> Option<u8> {
+    /// `offset` 자리의 바이트. 끝이면 None.
+    pub fn byte_at(&self, offset: usize) -> Option<u8> {
         let (i, inner) = self.locate(offset);
         self.pieces.get(i).map(|p| self.piece_bytes(p)[inner])
     }
@@ -551,6 +552,11 @@ impl Buffer {
             out.extend_from_slice(c);
         }
         String::from_utf8(out).expect("범위는 글자 경계여야 한다")
+    }
+
+    /// `range`의 바이트를 차례로 넘긴다 (글자 경계가 아니어도 된다).
+    pub fn bytes_in(&self, range: Range<usize>) -> impl Iterator<Item = u8> + '_ {
+        self.chunks_in(range).flat_map(|(_, c)| c.iter().copied())
     }
 
     /// `line`번째 줄의 내용 (`\n` 제외).
