@@ -1774,16 +1774,33 @@ impl Vi {
                 let pieces: Vec<String> = if single {
                     vec![reg.text.repeat(n); ranges.len()]
                 } else {
-                    let lines: Vec<&str> = reg.text.split('\n').collect();
-                    (0..ranges.len())
-                        .map(|i| lines.get(i).map_or(String::new(), |l| l.repeat(n)))
-                        .collect()
+                    reg.text.split('\n').map(|l| l.repeat(n)).collect()
                 };
-                let edits: Vec<(Range<usize>, &str)> = ranges
-                    .iter()
-                    .zip(&pieces)
-                    .map(|(r, t)| (r.clone(), t.as_str()))
+                let mut edits: Vec<(Range<usize>, String)> = (0..ranges.len())
+                    .map(|i| {
+                        (
+                            ranges[i].clone(),
+                            pieces.get(i).cloned().unwrap_or_default(),
+                        )
+                    })
                     .collect();
+                // 블록보다 줄이 많으면 남은 줄은 블록 아래 줄들에 같은 가로 위치로.
+                if pieces.len() > ranges.len() {
+                    let buf = ed.buffer();
+                    let r0 = &ranges[0];
+                    let c0 = content(buf, line_of(buf, r0.start));
+                    let col = position_at(&buf.slice(c0.start..r0.start.min(c0.end)), usize::MAX);
+                    let below = line_of(buf, ranges[ranges.len() - 1].start) + 1;
+                    edits.extend(block_insert_edits(
+                        buf,
+                        below,
+                        col,
+                        &pieces[ranges.len()..],
+                        nl,
+                    ));
+                }
+                let edits: Vec<(Range<usize>, &str)> =
+                    edits.iter().map(|(r, t)| (r.clone(), t.as_str())).collect();
                 let first = ranges[0].start;
                 ed.begin_group();
                 ed.replace_ranges(&edits);
@@ -1880,32 +1897,8 @@ impl Vi {
                 if !before && cur < content(buf, line).end {
                     col = position_at(&t, char_end_in_line(buf, cur) - start);
                 }
-                let last = last_line(buf);
-                let mut edits: Vec<(Range<usize>, String)> = Vec::new();
-                let mut tail = String::new();
-                for (i, piece) in reg.text.split('\n').enumerate() {
-                    let piece = piece.repeat(n);
-                    let l = line + i;
-                    if l <= last {
-                        let lt = text::text(buf, l);
-                        let ls = content(buf, l).start;
-                        let width = position_at(&lt, lt.len());
-                        if width < col {
-                            let pad = " ".repeat((col - width).div_ceil(CELL));
-                            edits.push((ls + lt.len()..ls + lt.len(), format!("{pad}{piece}")));
-                        } else {
-                            let b = byte_covering_exact(&lt, col);
-                            edits.push((ls + b..ls + b, piece));
-                        }
-                    } else {
-                        tail.push_str(nl);
-                        tail.push_str(&" ".repeat(col / CELL));
-                        tail.push_str(&piece);
-                    }
-                }
-                if !tail.is_empty() {
-                    edits.push((buf.len()..buf.len(), tail));
-                }
+                let pieces: Vec<String> = reg.text.split('\n').map(|p| p.repeat(n)).collect();
+                let edits = block_insert_edits(buf, line, col, &pieces, nl);
                 let first = edits.first().map_or(cur, |(r, _)| r.start);
                 let edits: Vec<(Range<usize>, &str)> =
                     edits.iter().map(|(r, t)| (r.clone(), t.as_str())).collect();
@@ -2363,6 +2356,43 @@ fn dubeolsik_to_qwerty(text: &str) -> String {
         }
     }
     out
+}
+
+/// 블록 글 `pieces`를 `line`줄부터 한 줄에 하나씩 가로 위치 `col`(단위)에 넣는 편집.
+/// 짧은 줄은 공백으로 채우고, 문서 끝을 넘으면 줄을 새로 만든다.
+fn block_insert_edits(
+    buf: &crate::text::Buffer,
+    line: usize,
+    col: usize,
+    pieces: &[String],
+    nl: &str,
+) -> Vec<(Range<usize>, String)> {
+    let last = last_line(buf);
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    let mut tail = String::new();
+    for (i, piece) in pieces.iter().enumerate() {
+        let l = line + i;
+        if l <= last {
+            let lt = text::text(buf, l);
+            let ls = content(buf, l).start;
+            let width = position_at(&lt, lt.len());
+            if width < col {
+                let pad = " ".repeat((col - width).div_ceil(CELL));
+                edits.push((ls + lt.len()..ls + lt.len(), format!("{pad}{piece}")));
+            } else {
+                let b = byte_covering_exact(&lt, col);
+                edits.push((ls + b..ls + b, piece.clone()));
+            }
+        } else {
+            tail.push_str(nl);
+            tail.push_str(&" ".repeat(col / CELL));
+            tail.push_str(piece);
+        }
+    }
+    if !tail.is_empty() {
+        edits.push((buf.len()..buf.len(), tail));
+    }
+    edits
 }
 
 /// (비주얼 두 모서리, 각 구간)

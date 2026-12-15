@@ -639,6 +639,12 @@ fn visual_block_put_replaces_each_range() {
     // 블록 레지스터 → 줄마다 차례로
     let (text, _) = run("ab\ncd\nxy\nzw", "<C-v>jy2jl<C-v>jp");
     assert_eq!(text, "ab\ncd\nxa\nzc");
+    // 블록보다 줄이 많은 레지스터 → 남은 줄은 블록 아래에 같은 가로 위치로
+    let (text, _) = run("ab\ncd\nef\nxy\nzw\nuv", "<C-v>jjy3jl<C-v>jp");
+    assert_eq!(text, "ab\ncd\nef\nxa\nzc\nuev");
+    // 문서 끝을 넘으면 줄을 새로 만든다
+    let (text, _) = run("ab\ncd\nef\nxy", "<C-v>jjy3jl<C-v>p");
+    assert_eq!(text, "ab\ncd\nef\nxa\n c\n e");
     // 줄 레지스터 → 블록을 지우고 아래 줄에
     let (text, _) = run("one\nabcd\nefgh", "yyjl<C-v>jlp");
     assert_eq!(text, "one\nad\neh\none");
