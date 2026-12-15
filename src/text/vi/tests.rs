@@ -518,17 +518,48 @@ fn mouse_drag_keeps_direction_and_box_becomes_block() {
     t.feed("d");
     assert_eq!(t.text(), "ad\neh\nil");
 
-    // 다른 줄에 흩어진 ⌘D 선택은 박스가 아니다
-    let mut t = T::new("ab ab\nab");
-    t.ed.set_selections(&[(0, 2), (3, 5)], 1);
+    // 짧은 줄에서 끝나는 박스도 좁아지지 않는다 (플랫폼이 만든 구간 그대로)
+    let mut t = T::new("abcdef\nabcdef\nab");
+    t.ed.set_selections(&[(1, 5), (8, 12), (16, 16)], 2);
     t.vi.sync(&mut t.ed);
-    assert_ne!(t.vi.mode(), Mode::Visual(VisualKind::Block));
+    assert_eq!(t.vi.mode(), Mode::Visual(VisualKind::Block));
+    t.feed("d");
+    assert_eq!(t.text(), "af\naf\nab");
+
+    // ⌘D로 고른 곳은 고른 글자만 지운다
+    let mut t = T::new("foo a\nx foo b");
+    t.ed.set_selections(&[(0, 3), (8, 11)], 1);
+    t.vi.sync(&mut t.ed);
+    t.feed("d");
+    assert_eq!(t.text(), " a\nx  b");
+    // 키로 비주얼 블록을 다시 열면 지난 구간을 쓰지 않는다
+    let mut t = T::new("abcd\nabcd");
+    t.ed.set_selections(&[(0, 2), (5, 7)], 1);
+    t.vi.sync(&mut t.ed);
+    t.feed("<Esc>gg<C-v>jd");
+    assert_eq!(t.text(), "bcd\nbcd");
+}
+
+#[test]
+fn dot_after_insert_then_move_without_typing() {
+    // i X → Esc . : 옮기기 전 입력(X)을 되풀이
+    let mut t = T::new("hello");
+    t.feed("i");
+    t.typed("X");
+    t.moved(3);
+    t.feed("<Esc>");
+    assert_eq!(t.text(), "Xhello");
+    t.feed("0.");
+    assert_eq!(t.text(), "XXhello");
 }
 
 #[test]
 fn hangul_layout_ex_commands() {
     assert_eq!(dubeolsik_to_qwerty("ㅈㅂ"), "wq");
-    assert_eq!(dubeolsik_to_qwerty("ㄴㄷㅅ ㅊㅠ=ㅕㅜㅜ믇ㅇ"), "set cb=unnamed");
+    assert_eq!(
+        dubeolsik_to_qwerty("ㄴㄷㅅ ㅊㅠ=ㅕㅜㅜ믇ㅇ"),
+        "set cb=unnamed"
+    );
     assert_eq!(dubeolsik_to_qwerty("ㅜㅐㅗ"), "noh");
     let mut t = T::new("a");
     assert_eq!(t.feed(":ㅈ<CR>"), Effect::Save);

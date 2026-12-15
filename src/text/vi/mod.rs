@@ -156,6 +156,8 @@ struct InsertSession {
     command: Option<Command>,
     /// 마지막으로 본 주 커서. 입력 없이 바뀌었으면 커서를 옮긴 것.
     head: usize,
+    /// 커서를 옮기기 전에 친 글 (`.`용). 옮긴 뒤 아무것도 안 쳤으면 이것을 되풀이한다.
+    before_move: Option<(Command, String)>,
 }
 
 /// 연산자가 다룰 곳.
@@ -190,6 +192,9 @@ pub struct Vi {
     want: Option<usize>,
     /// 비주얼 모드의 (고정 끝, 커서). 둘 다 글자 시작 자리.
     visual: (usize, usize),
+    /// 마우스 박스 선택·⌘D처럼 플랫폼이 만든 여러 구간. 그때의 `visual`과 함께
+    /// 두고, 키로 `visual`이 바뀌면 (값이 달라지면) 쓰지 않는다.
+    ranges: Option<MultiRanges>,
     last_visual: Option<(VisualKind, usize, usize)>,
     marks: HashMap<char, usize>,
     /// 마지막으로 건너뛰기 전 자리 ('' ``).
@@ -215,6 +220,7 @@ impl Vi {
             message: None,
             want: None,
             visual: (0, 0),
+            ranges: None,
             last_visual: None,
             marks: HashMap::new(),
             jump: None,
@@ -264,7 +270,14 @@ impl Vi {
         match self.mode {
             Mode::Normal | Mode::Visual(_) => {
                 let sel = ed.selections()[ed.primary()];
-                if sel.is_empty() {
+                self.ranges = None;
+                if let Some((corners, ranges)) = multi_ranges(ed) {
+                    // ⌥-드래그 박스·⌘D로 고른 여러 곳은 비주얼 블록으로, 구간은 그대로
+                    // (짧은 줄에서 끝나는 박스도 좁아지지 않게).
+                    self.visual = corners;
+                    self.ranges = Some((corners, ranges));
+                    self.mode = Mode::Visual(VisualKind::Block);
+                } else if sel.is_empty() {
                     if matches!(self.mode, Mode::Visual(_)) {
                         self.mode = Mode::Normal;
                     }
@@ -272,11 +285,6 @@ impl Vi {
                         let at = clamp_normal(ed.buffer(), ed.head());
                         ed.set_cursor(at, false);
                     }
-                } else if let Some(corners) = box_corners(ed) {
-                    // ⌥-드래그 박스 선택은 비주얼 블록으로.
-                    self.visual = corners;
-                    self.mode = Mode::Visual(VisualKind::Block);
-                    self.show_visual(ed);
                 } else {
                     // 마우스로 고른 곳은 글자 단위 비주얼 모드로 (vim과 같음).
                     // 선택은 그대로 둔다: 다시 만들면 한 글자를 오른쪽에서 왼쪽으로
@@ -345,6 +353,20 @@ impl Vi {
         key: Key,
     ) -> Effect {
         self.message = None;
+        let effect = self.key_inner(sh, ed, host, key);
+        if !matches!(self.mode, Mode::Visual(VisualKind::Block)) {
+            self.ranges = None;
+        }
+        effect
+    }
+
+    fn key_inner(
+        &mut self,
+        sh: &mut Shared,
+        ed: &mut Editor,
+        host: &mut dyn Host,
+        key: Key,
+    ) -> Effect {
         match self.mode {
             Mode::Insert => self.insert_key(sh, ed, key),
             Mode::CommandLine => self.command_key(sh, ed, host, key),
@@ -433,6 +455,7 @@ impl Vi {
             open,
             command,
             head: ed.head(),
+            before_move: None,
         });
     }
 
@@ -446,7 +469,17 @@ impl Vi {
         let head = ed.head();
         if let Some(session) = self.insert.as_mut() {
             if !edited && session.head != head {
+                let buf = ed.buffer();
+                let typed = (session.start < session.head
+                    && session.head <= buf.len()
+                    && buf.is_char_boundary(session.start))
+                .then(|| buf.slice(session.start..session.head).replace("\r\n", "\n"));
+                let before_move = match (session.command, typed) {
+                    (Some(cmd), Some(text)) => Some((cmd, text)),
+                    _ => session.before_move.take(),
+                };
                 *session = InsertSession {
+                    before_move,
                     start: head,
                     count: 1,
                     open: None,
@@ -482,12 +515,22 @@ impl Vi {
             ed.insert(&unit.repeat(session.count - 1));
         }
         let normalized = inserted.replace("\r\n", "\n");
-        if !self.replaying
-            && let Some(cmd) = session.command
+        if normalized.is_empty()
+            && let Some((cmd, text)) = session.before_move
         {
-            sh.repeat = Some((cmd, Some(normalized.clone())));
+            // i X → Esc: 옮긴 뒤 친 글이 없으면 옮기기 전 입력을 되풀이 (vim과 같음).
+            if !self.replaying {
+                sh.repeat = Some((cmd, Some(text.clone())));
+            }
+            sh.last_insert = text;
+        } else {
+            if !self.replaying
+                && let Some(cmd) = session.command
+            {
+                sh.repeat = Some((cmd, Some(normalized.clone())));
+            }
+            sh.last_insert = normalized;
         }
-        sh.last_insert = normalized;
         // 여러 줄에 넣었으면 첫 줄 넣은 자리로, 아니면 한 글자 앞으로 (vim과 같음).
         let at = if ed.selections().len() > 1 {
             ed.selections()[0].head - inserted.len().min(ed.selections()[0].head)
@@ -2007,6 +2050,13 @@ impl Vi {
 
     /// 비주얼 블록의 줄마다 구간 (넓은 글자가 걸치면 통째로).
     fn block_ranges(&self, ed: &Editor, to_eol: bool) -> Vec<Range<usize>> {
+        if let Some((snapshot, ranges)) = &self.ranges
+            && *snapshot == self.visual
+            && !to_eol
+            && self.want != Some(END)
+        {
+            return ranges.clone();
+        }
         let buf = ed.buffer();
         let (a, h) = self.visual;
         let col = |off: usize| {
@@ -2253,24 +2303,20 @@ fn dubeolsik_to_qwerty(text: &str) -> String {
     out
 }
 
-/// 선택이 여럿이고 이어진 줄마다 하나씩이면 박스 선택으로 보고 비주얼 블록의
-/// 두 모서리 (고정 끝, 움직이는 끝)를 준다. 주 선택이 움직이는 쪽.
-fn box_corners(ed: &Editor) -> Option<(usize, usize)> {
+/// (비주얼 두 모서리, 각 구간)
+type MultiRanges = ((usize, usize), Vec<Range<usize>>);
+
+/// 선택이 여럿이고 빈 것만 있지 않으면 (⌥-드래그 박스, ⌘D) 비주얼 블록의 두 모서리
+/// (고정 끝, 움직이는 끝)와 각 구간. 주 선택이 움직이는 쪽.
+fn multi_ranges(ed: &Editor) -> Option<MultiRanges> {
     let sels = ed.selections();
     if sels.len() < 2 || sels.iter().all(|s| s.is_empty()) {
         return None;
     }
     let buf = ed.buffer();
-    let first = line_of(buf, sels[0].range().start);
-    for (i, s) in sels.iter().enumerate() {
-        let r = s.range();
-        if line_of(buf, r.start) != first + i || line_of(buf, r.end) != first + i {
-            return None;
-        }
-    }
     let primary = ed.primary();
     let far = if primary == 0 { sels.len() - 1 } else { 0 };
-    // 박스의 오른쪽 끝은 그 앞 글자 (비주얼 블록은 끝 글자를 포함하므로).
+    // 구간의 오른쪽 끝은 그 앞 글자 (비주얼은 끝 글자를 포함하므로).
     let corner = |at: usize, other: usize| {
         if at > other {
             prev_cell(buf, at).max(other)
@@ -2279,7 +2325,8 @@ fn box_corners(ed: &Editor) -> Option<(usize, usize)> {
         }
     };
     let (p, f) = (sels[primary], sels[far]);
-    Some((corner(f.anchor, f.head), corner(p.head, p.anchor)))
+    let corners = (corner(f.anchor, f.head), corner(p.head, p.anchor));
+    Some((corners, sels.iter().map(|s| s.range()).collect()))
 }
 
 /// `end` 앞 글자 묶음의 시작 (같은 줄, 줄 처음이면 그대로).

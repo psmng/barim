@@ -749,7 +749,9 @@ impl EditorView {
         {
             h.invalidate_from(line);
         }
-        if edited {
+        // 내용이 실제로 바뀐 때만 폭을 다시 잰다 (vi 이동 키는 편집이 아니다.
+        // 아주 긴 줄에서 키마다 줄 전체 폭을 재면 느리다).
+        if edited && changed_from.is_some() {
             self.grow_width_for_caret_line();
             self.update_frame_size();
             self.update_ruler_thickness();
@@ -889,8 +891,15 @@ impl EditorView {
         let units = {
             let editor = iv.editor.borrow();
             let buffer = editor.buffer();
+            // 그리는 폭은 MAX_DRAW_CHARS 칸에서 자르므로 줄 앞쪽만 재면 된다
+            // (아주 긴 줄에서 편집할 때마다 줄 전체를 복사하지 않게).
             let width_of = |offset: usize| {
-                position_at(&buffer.line(buffer.line_of_offset(offset)), usize::MAX)
+                let r = buffer.line_range(buffer.line_of_offset(offset));
+                let mut end = r.end.min(r.start + MAX_DRAW_CHARS * 4);
+                while end < r.end && !buffer.is_char_boundary(end) {
+                    end += 1;
+                }
+                position_at(&buffer.slice(r.start..end), usize::MAX)
             };
             // 커서가 아주 많으면(수십만 줄 박스 등) 앞쪽 일부와 주 커서만 본다.
             editor
