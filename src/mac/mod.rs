@@ -9,6 +9,8 @@ mod line_numbers;
 mod mapper;
 mod menu;
 mod recent_menu;
+mod status_bar;
+mod vi_mode;
 mod widths;
 
 pub use app::run;

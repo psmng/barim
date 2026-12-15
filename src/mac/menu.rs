@@ -68,6 +68,8 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
             Some(("다음 찾기", sel!(findNext:), "g")),
             Some(("이전 찾기", sel!(findPrevious:), "G")),
             Some(("선택한 내용으로 찾기", sel!(useSelectionForFind:), "e")),
+            None,
+            Some(("vi 모드", sel!(toggleViMode:), "")),
         ],
     );
 

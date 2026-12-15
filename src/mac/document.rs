@@ -14,9 +14,9 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSApplication,
-    NSBackingStoreType, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSMenuItem,
-    NSModalResponseOK, NSSavePanel, NSScrollView, NSWindow, NSWindowDelegate, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowTabbingMode,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSMenuItem, NSModalResponseOK, NSSavePanel, NSScrollView, NSView,
+    NSWindow, NSWindowDelegate, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTabbingMode,
 };
 use objc2_foundation::{
     NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, ns_string,
@@ -27,6 +27,8 @@ use super::editor_view::EditorView;
 use super::line_numbers::LineNumberRuler;
 use super::mapper::SnapshotMapper;
 use super::recent_menu;
+use super::status_bar::{self, StatusBar};
+use super::vi_mode;
 
 /// 새 창의 기본 크기 (포인트 단위).
 const INITIAL_WIDTH: f64 = 900.0;
@@ -373,6 +375,15 @@ pub fn current(mtm: MainThreadMarker) -> Option<Retained<Document>> {
     })
 }
 
+/// 이 편집 뷰를 가진 문서.
+pub fn for_editor(view: &EditorView) -> Option<Retained<Document>> {
+    DOCUMENTS.with_borrow(|docs| {
+        docs.iter()
+            .find(|d| std::ptr::eq(&**d.editor(), view))
+            .cloned()
+    })
+}
+
 /// 이 경로를 이미 연 문서.
 pub fn with_path(path: &Path) -> Option<Retained<Document>> {
     DOCUMENTS.with_borrow(|docs| {
@@ -431,7 +442,22 @@ fn new_window(mtm: MainThreadMarker) -> (Retained<NSWindow>, Retained<EditorView
     let editor = EditorView::new(mtm);
     scroll.setDocumentView(Some(&editor));
     LineNumberRuler::install(mtm, &scroll, &editor);
-    window.setContentView(Some(&scroll));
+
+    // 본문(스크롤 뷰) 아래에 상태 표시줄.
+    let content = NSView::initWithFrame(NSView::alloc(mtm), rect);
+    let bar = StatusBar::new(mtm, INITIAL_WIDTH);
+    scroll.setFrame(NSRect::new(
+        NSPoint::new(0.0, status_bar::HEIGHT),
+        NSSize::new(INITIAL_WIDTH, INITIAL_HEIGHT - status_bar::HEIGHT),
+    ));
+    scroll.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    content.addSubview(&scroll);
+    content.addSubview(&bar.view);
+    window.setContentView(Some(&content));
+    editor.set_status_bar(bar);
+    editor.set_vi(vi_mode::enabled());
     window.makeFirstResponder(Some(&editor));
     window.center();
     (window, editor)

@@ -14,7 +14,8 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationTerminateReply, NSMenuItem, NSModalResponseOK, NSOpenPanel,
+    NSApplicationTerminateReply, NSControlStateValueOff, NSControlStateValueOn, NSMenuItem,
+    NSModalResponseOK, NSOpenPanel,
 };
 use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSURL};
 
@@ -22,7 +23,7 @@ use super::codec::CfCodec;
 use super::document::{self, Document, alert};
 use super::find_panel::FindPanel;
 use super::mapper::SnapshotMapper;
-use super::{menu, recent_menu};
+use super::{menu, recent_menu, vi_mode};
 
 #[derive(Default)]
 struct Ivars {
@@ -179,9 +180,27 @@ define_class!(
             self.find_panel().use_selection();
         }
 
+        /// 편집 > vi 모드: 모든 문서에서 켜고 끈다 (설정에 기억).
+        #[unsafe(method(toggleViMode:))]
+        fn toggle_vi_mode(&self, _sender: Option<&AnyObject>) {
+            let on = !vi_mode::enabled();
+            vi_mode::set_enabled(on);
+            for doc in document::all() {
+                doc.editor().set_vi(on);
+            }
+        }
+
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
             match item.action() {
+                Some(s) if s == sel!(toggleViMode:) => {
+                    item.setState(if vi_mode::enabled() {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                    true
+                }
                 Some(s) if s == sel!(clearRecent:) => !recent_menu::is_empty(),
                 Some(s) if s == sel!(saveDocument:) || s == sel!(saveDocumentAs:) => {
                     document::current(self.mtm()).is_some()

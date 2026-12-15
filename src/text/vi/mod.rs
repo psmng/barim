@@ -298,9 +298,36 @@ impl Vi {
         }
     }
 
+    /// 명령줄 글자 (앞 글자 `:` 등은 빼고, 조합 중인 글자도 뺀다).
+    pub fn command_line(&self) -> &str {
+        &self.command
+    }
+
+    /// 명령줄의 UTF-16 구간을 바꾼다 (입력기가 앞 글자를 고쳐 쓸 때).
+    pub fn replace_command(&mut self, utf16: Range<usize>, text: &str) {
+        let byte_at = |u: usize| {
+            let mut n = 0;
+            for (i, c) in self.command.char_indices() {
+                if n >= u {
+                    return i;
+                }
+                n += c.len_utf16();
+            }
+            self.command.len()
+        };
+        let (a, b) = (byte_at(utf16.start), byte_at(utf16.end.max(utf16.start)));
+        self.command.replace_range(a..b, text);
+        self.marked.clear();
+    }
+
     /// 명령줄에서 조합 중인 글자.
     pub fn set_marked(&mut self, text: &str) {
         self.marked = text.to_string();
+    }
+
+    /// 명령줄에서 조합 중인 글자.
+    pub fn marked(&self) -> &str {
+        &self.marked
     }
 
     /// 키 하나를 처리한다.
