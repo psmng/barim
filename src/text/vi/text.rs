@@ -45,8 +45,58 @@ pub fn cell_index(cells: &[(usize, usize, char)], byte: usize) -> usize {
 /// 줄의 첫 공백 아닌 글자 자리 (없으면 줄 끝).
 pub fn first_non_blank(buf: &Buffer, line: usize) -> usize {
     let r = content(buf, line);
-    let t = buf.slice(r.clone());
-    r.start + t.len() - t.trim_start_matches([' ', '\t']).len()
+    let blanks = buf
+        .bytes_in(r.clone())
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    r.start + blanks
+}
+
+/// 글자 묶음을 셀 때 줄 전체 대신 커서 근처만 보는 폭. 아주 긴 줄에서도
+/// 키 하나에 줄 전체를 훑지 않도록.
+const WINDOW: usize = 256;
+
+/// `offset` 앞에서 글자 묶음이 반드시 끊기는 자리: 가장 가까운 ASCII 글자 앞
+/// (없으면 `WINDOW` 앞의 글자 경계, 줄 처음보다 앞으로는 가지 않는다).
+fn boundary_before(buf: &Buffer, line_start: usize, offset: usize) -> usize {
+    let lo = offset.saturating_sub(WINDOW).max(line_start);
+    let mut at = offset;
+    while at > lo {
+        at -= 1;
+        if buf.byte_at(at).is_some_and(|b| b < 0x80) {
+            return at;
+        }
+    }
+    let mut at = lo;
+    while at < offset && !buf.is_char_boundary(at) {
+        at += 1;
+    }
+    at
+}
+
+/// 줄 `r` 안에서 `offset`을 덮는 글자 묶음 (시작, 끝). 줄 끝이면 None.
+pub fn cell_at(buf: &Buffer, r: &Range<usize>, offset: usize) -> Option<(usize, usize)> {
+    if offset >= r.end {
+        return None;
+    }
+    let s = boundary_before(buf, r.start, offset + 1);
+    let mut e = (offset + 64).min(r.end);
+    while e < r.end && !buf.is_char_boundary(e) {
+        e += 1;
+    }
+    let t = buf.slice(s..e);
+    let found = clusters(&t).find(|&(_, ce, ..)| s + ce > offset);
+    Some(found.map_or((offset, e), |(cs, ce, ..)| (s + cs, s + ce)))
+}
+
+/// 줄 처음(`line_start`)과 `end` 사이에서 `end` 바로 앞 글자 묶음의 시작.
+pub fn cell_before(buf: &Buffer, line_start: usize, end: usize) -> usize {
+    if end <= line_start {
+        return end;
+    }
+    let s = boundary_before(buf, line_start, end);
+    let t = buf.slice(s..end);
+    s + clusters(&t).last().map_or(0, |c| c.0)
 }
 
 /// 줄 앞 들여쓰기 글자.
@@ -61,17 +111,12 @@ pub fn clamp_normal(buf: &Buffer, offset: usize) -> usize {
     let offset = offset.min(buf.len());
     let line = line_of(buf, offset);
     let r = content(buf, line);
-    if offset >= r.end && r.end > r.start {
-        let t = buf.slice(r.clone());
-        r.start + cells(&t).last().map_or(0, |c| c.0)
-    } else if offset > r.end {
-        r.end
+    if offset >= r.end {
+        // 줄 끝이면 마지막 글자로 (빈 줄이면 줄 처음).
+        cell_before(buf, r.start, r.end)
     } else {
         // 묶음 중간이면 묶음 앞으로.
-        let t = buf.slice(r.clone());
-        let c = cells(&t);
-        let i = cell_index(&c, offset - r.start);
-        r.start + c.get(i).map_or(offset - r.start, |c| c.0)
+        cell_at(buf, &r, offset).map_or(offset, |c| c.0)
     }
 }
 
@@ -86,8 +131,7 @@ pub fn char_end(buf: &Buffer, offset: usize) -> usize {
             buf.len()
         };
     }
-    let t = buf.slice(offset..r.end);
-    offset + clusters(&t).next().map_or(t.len(), |(_, e, ..)| e)
+    cell_at(buf, &r, offset).map_or(r.end, |c| c.1)
 }
 
 /// 같은 줄 안에서 앞 묶음의 시작 (줄 처음이면 None).
@@ -97,8 +141,7 @@ pub fn prev_in_line(buf: &Buffer, offset: usize) -> Option<usize> {
     if offset <= r.start {
         return None;
     }
-    let t = buf.slice(r.start..offset.min(r.end));
-    Some(r.start + cells(&t).last().map_or(0, |c| c.0))
+    Some(cell_before(buf, r.start, offset.min(r.end)))
 }
 
 /// 단어 이동용 글자 종류. 한글·한자·가나는 영문과 다른 단어로 본다 (vim과 같음).
@@ -455,10 +498,12 @@ pub fn quote_object(buf: &Buffer, at: usize, quote: char, around: bool) -> Optio
         .collect();
     let col = at - r.start;
     let pair = quotes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .find(|p| p[0] <= col && col <= p[1])
-        .or_else(|| quotes.chunks_exact(2).find(|p| p[0] > col))?;
-    let (open, close) = (pair[0], pair[1]);
+        .or_else(|| quotes.as_chunks::<2>().0.iter().find(|p| p[0] > col))?;
+    let [open, close] = *pair;
     if !around {
         return Some(r.start + open + 1..r.start + close);
     }

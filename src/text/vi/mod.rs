@@ -154,6 +154,8 @@ struct InsertSession {
     open: Option<String>,
     /// `.`으로 되풀이할 명령.
     command: Option<Command>,
+    /// 마지막으로 본 주 커서. 입력 없이 바뀌었으면 커서를 옮긴 것.
+    head: usize,
 }
 
 /// 연산자가 다룰 곳.
@@ -270,8 +272,15 @@ impl Vi {
                         let at = clamp_normal(ed.buffer(), ed.head());
                         ed.set_cursor(at, false);
                     }
+                } else if let Some(corners) = box_corners(ed) {
+                    // ⌥-드래그 박스 선택은 비주얼 블록으로.
+                    self.visual = corners;
+                    self.mode = Mode::Visual(VisualKind::Block);
+                    self.show_visual(ed);
                 } else {
-                    // 마우스로 고른 곳은 비주얼 모드로.
+                    // 마우스로 고른 곳은 글자 단위 비주얼 모드로 (vim과 같음).
+                    // 선택은 그대로 둔다: 다시 만들면 한 글자를 오른쪽에서 왼쪽으로
+                    // 끌 때 방향이 뒤집혀 끄는 시작점이 따라 움직인다.
                     let buf = ed.buffer();
                     let r = sel.range();
                     let last = prev_cell(buf, r.end).max(r.start);
@@ -280,10 +289,7 @@ impl Vi {
                     } else {
                         (last, r.start)
                     };
-                    if !matches!(self.mode, Mode::Visual(_)) {
-                        self.mode = Mode::Visual(VisualKind::Char);
-                    }
-                    self.show_visual(ed);
+                    self.mode = Mode::Visual(VisualKind::Char);
                 }
             }
             Mode::Insert | Mode::CommandLine => {}
@@ -395,12 +401,20 @@ impl Vi {
             Key::Delete => ed.delete_forward(),
             Key::Ctrl('w') => ed.delete_word_backward(),
             Key::Ctrl('u') => ed.delete_to_line_start(),
-            Key::Left => ed.move_cursor(super::Motion::Left, false),
-            Key::Right => ed.move_cursor(super::Motion::Right, false),
-            Key::Up => ed.move_cursor(super::Motion::Up, false),
-            Key::Down => ed.move_cursor(super::Motion::Down, false),
+            Key::Left | Key::Right | Key::Up | Key::Down => {
+                let m = match key {
+                    Key::Left => super::Motion::Left,
+                    Key::Right => super::Motion::Right,
+                    Key::Up => super::Motion::Up,
+                    _ => super::Motion::Down,
+                };
+                ed.move_cursor(m, false);
+                self.after_change(ed, false);
+                return Effect::None;
+            }
             _ => return Effect::Beep,
         }
+        self.after_change(ed, true);
         Effect::None
     }
 
@@ -418,7 +432,34 @@ impl Vi {
             count,
             open,
             command,
+            head: ed.head(),
         });
+    }
+
+    /// 입력 모드에서 바깥(입력기·마우스·메뉴)이 문서나 커서를 바꾼 뒤 부른다.
+    /// `edited`가 아닌데 커서가 움직였으면 vim처럼 입력을 거기서 끊는다:
+    /// `.`과 숫자 반복은 옮긴 뒤에 친 글만 되풀이한다.
+    pub fn after_change(&mut self, ed: &Editor, edited: bool) {
+        if self.mode != Mode::Insert {
+            return;
+        }
+        let head = ed.head();
+        if let Some(session) = self.insert.as_mut() {
+            if !edited && session.head != head {
+                *session = InsertSession {
+                    start: head,
+                    count: 1,
+                    open: None,
+                    command: session.command.as_ref().map(|_| Command {
+                        register: None,
+                        count: None,
+                        action: Action::Insert(InsertAt::Cursor),
+                    }),
+                    head,
+                };
+            }
+            session.head = head;
+        }
     }
 
     fn end_insert(&mut self, sh: &mut Shared, ed: &mut Editor) {
@@ -535,6 +576,14 @@ impl Vi {
         if cmd.is_empty() {
             return Effect::None;
         }
+        // 한글 자판인 채로 친 명령 (`:ㅈ` = `:w`)은 영문 자리로 바꿔 읽는다.
+        let converted;
+        let cmd = if cmd.starts_with(is_hangul) {
+            converted = dubeolsik_to_qwerty(cmd);
+            converted.as_str()
+        } else {
+            cmd
+        };
         let buf = ed.buffer();
         if let Ok(n) = cmd.parse::<usize>() {
             let line = n.saturating_sub(1).min(last_line(buf));
@@ -959,8 +1008,8 @@ impl Vi {
         }
         let vertical = |vi: &mut Vi, target: usize| -> (usize, Kind) {
             let want = vi.want.unwrap_or_else(|| {
-                let t = text::text(buf, line);
-                position_at(&t, from - r.start)
+                let t = buf.slice(r.start..from.clamp(r.start, r.end));
+                position_at(&t, t.len())
             });
             vi.want = Some(want);
             let t = text::text(buf, target);
@@ -1064,9 +1113,15 @@ impl Vi {
             Motion::LastNonBlank => {
                 let l = (line + n - 1).min(last);
                 let c = content(buf, l);
-                let t = buf.slice(c.clone());
-                let trimmed = t.trim_end_matches([' ', '\t']).len();
-                (c.start + prev_byte_cell(&t, trimmed), Kind::Inclusive)
+                // 뒤에서부터 공백이 아닌 글자를 찾는다 (긴 줄 전체를 복사하지 않게).
+                let mut end = c.end;
+                while end > c.start && matches!(buf.byte_at(end - 1), Some(b' ' | b'\t')) {
+                    end -= 1;
+                }
+                (
+                    text::cell_before(buf, c.start, end).min(end),
+                    Kind::Inclusive,
+                )
             }
             Motion::Column => {
                 let t = text::text(buf, line);
@@ -2157,13 +2212,79 @@ fn char_end_in_line(buf: &crate::text::Buffer, off: usize) -> usize {
     }
 }
 
+fn is_hangul(c: char) -> bool {
+    matches!(c, '\u{3131}'..='\u{318E}' | '\u{AC00}'..='\u{D7A3}')
+}
+
+/// 두벌식 자판으로 친 한글을 같은 자리의 영문 키로 (`ㅈㅂ` → `wq`, `퍋` → `vjt`).
+fn dubeolsik_to_qwerty(text: &str) -> String {
+    const LEAD: [&str; 19] = [
+        "r", "R", "s", "e", "E", "f", "a", "q", "Q", "t", "T", "d", "w", "W", "c", "z", "x", "v",
+        "g",
+    ];
+    const VOWEL: [&str; 21] = [
+        "k", "o", "i", "O", "j", "p", "u", "P", "h", "hk", "ho", "hl", "y", "n", "nj", "np", "nl",
+        "b", "m", "ml", "l",
+    ];
+    const TAIL: [&str; 28] = [
+        "", "r", "R", "rt", "s", "sw", "sg", "e", "f", "fr", "fa", "fq", "ft", "fx", "fv", "fg",
+        "a", "q", "qt", "t", "T", "d", "w", "c", "z", "x", "v", "g",
+    ];
+    // 호환용 자모 U+3131..U+3163 (ㄱ..ㅣ) 순서.
+    const JAMO: [&str; 51] = [
+        "r", "R", "rt", "s", "sw", "sg", "e", "E", "f", "fr", "fa", "fq", "ft", "fx", "fv", "fg",
+        "a", "q", "Q", "qt", "t", "T", "d", "w", "W", "c", "z", "x", "v", "g", "k", "o", "i", "O",
+        "j", "p", "u", "P", "h", "hk", "ho", "hl", "y", "n", "nj", "np", "nl", "b", "m", "ml", "l",
+    ];
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let u = c as u32;
+        match u {
+            0xAC00..=0xD7A3 => {
+                let s = (u - 0xAC00) as usize;
+                out.push_str(LEAD[s / 588]);
+                out.push_str(VOWEL[s % 588 / 28]);
+                out.push_str(TAIL[s % 28]);
+            }
+            0x3131..=0x3163 => out.push_str(JAMO[(u - 0x3131) as usize]),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// 선택이 여럿이고 이어진 줄마다 하나씩이면 박스 선택으로 보고 비주얼 블록의
+/// 두 모서리 (고정 끝, 움직이는 끝)를 준다. 주 선택이 움직이는 쪽.
+fn box_corners(ed: &Editor) -> Option<(usize, usize)> {
+    let sels = ed.selections();
+    if sels.len() < 2 || sels.iter().all(|s| s.is_empty()) {
+        return None;
+    }
+    let buf = ed.buffer();
+    let first = line_of(buf, sels[0].range().start);
+    for (i, s) in sels.iter().enumerate() {
+        let r = s.range();
+        if line_of(buf, r.start) != first + i || line_of(buf, r.end) != first + i {
+            return None;
+        }
+    }
+    let primary = ed.primary();
+    let far = if primary == 0 { sels.len() - 1 } else { 0 };
+    // 박스의 오른쪽 끝은 그 앞 글자 (비주얼 블록은 끝 글자를 포함하므로).
+    let corner = |at: usize, other: usize| {
+        if at > other {
+            prev_cell(buf, at).max(other)
+        } else {
+            at
+        }
+    };
+    let (p, f) = (sels[primary], sels[far]);
+    Some((corner(f.anchor, f.head), corner(p.head, p.anchor)))
+}
+
 /// `end` 앞 글자 묶음의 시작 (같은 줄, 줄 처음이면 그대로).
 fn prev_cell(buf: &crate::text::Buffer, end: usize) -> usize {
     prev_in_line(buf, end).unwrap_or(end)
-}
-
-fn prev_byte_cell(text: &str, end: usize) -> usize {
-    clusters(&text[..end]).last().map_or(0, |(s, ..)| s)
 }
 
 fn clamp_boundary(buf: &crate::text::Buffer, mut at: usize) -> usize {

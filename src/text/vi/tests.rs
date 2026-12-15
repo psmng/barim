@@ -83,6 +83,14 @@ impl T {
     fn typed(&mut self, s: &str) {
         assert_eq!(self.vi.mode(), Mode::Insert);
         self.ed.insert(s);
+        self.vi.after_change(&self.ed, true);
+    }
+
+    /// 마우스·방향키로 커서를 옮긴 것처럼.
+    fn moved(&mut self, at: usize) {
+        self.ed.set_cursor(at, false);
+        self.vi.sync(&mut self.ed);
+        self.vi.after_change(&self.ed, false);
     }
 
     fn text(&self) -> String {
@@ -456,4 +464,109 @@ fn mouse_selection_becomes_visual() {
     t.ed.set_cursor(6, false);
     t.vi.sync(&mut t.ed);
     assert_eq!(t.cur(), 5);
+}
+
+#[test]
+fn moving_in_insert_mode_starts_a_new_insert() {
+    // vim: i →→→ X Esc . → X만 되풀이
+    let mut t = T::new("hello");
+    t.feed("i");
+    t.typed("A");
+    t.moved(4);
+    t.typed("X");
+    t.feed("<Esc>");
+    assert_eq!(t.text(), "AhelXlo");
+    assert_eq!(t.cur(), 4);
+    t.feed(".");
+    assert_eq!(t.text(), "AhelXXlo");
+    // 숫자 반복도 옮긴 뒤 글만
+    let mut t = T::new("ab");
+    t.feed("3i");
+    t.typed("x");
+    t.moved(3);
+    t.typed("y");
+    t.feed("<Esc>");
+    assert_eq!(t.text(), "xaby");
+    // 입력하는 동안 커서가 따라가는 것은 옮긴 것이 아니다
+    let mut t = T::new("");
+    t.feed("i");
+    t.typed("ab");
+    t.vi.after_change(&t.ed, false); // 조합 글자만 바뀐 경우
+    t.typed("c");
+    t.feed("<Esc>0.");
+    assert_eq!(t.text(), "abcabc");
+}
+
+#[test]
+fn mouse_drag_keeps_direction_and_box_becomes_block() {
+    // 오른쪽에서 왼쪽으로 한 글자: 선택 방향을 뒤집지 않는다
+    let mut t = T::new("hello world");
+    t.ed.select(6, 5);
+    t.vi.sync(&mut t.ed);
+    let s = t.ed.selections()[0];
+    assert_eq!((s.anchor, s.head), (6, 5));
+    assert_eq!(t.vi.mode(), Mode::Visual(VisualKind::Char));
+    t.feed("d");
+    assert_eq!(t.text(), "helloworld");
+
+    // ⌥-드래그 박스 (세 줄, 1..3칸) → 비주얼 블록
+    let mut t = T::new("abcd\nefgh\nijkl");
+    t.ed.set_selections(&[(1, 3), (6, 8), (11, 13)], 2);
+    t.vi.sync(&mut t.ed);
+    assert_eq!(t.vi.mode(), Mode::Visual(VisualKind::Block));
+    assert_eq!(t.ed.selections().len(), 3);
+    t.feed("d");
+    assert_eq!(t.text(), "ad\neh\nil");
+
+    // 다른 줄에 흩어진 ⌘D 선택은 박스가 아니다
+    let mut t = T::new("ab ab\nab");
+    t.ed.set_selections(&[(0, 2), (3, 5)], 1);
+    t.vi.sync(&mut t.ed);
+    assert_ne!(t.vi.mode(), Mode::Visual(VisualKind::Block));
+}
+
+#[test]
+fn hangul_layout_ex_commands() {
+    assert_eq!(dubeolsik_to_qwerty("ㅈㅂ"), "wq");
+    assert_eq!(dubeolsik_to_qwerty("ㄴㄷㅅ ㅊㅠ=ㅕㅜㅜ믇ㅇ"), "set cb=unnamed");
+    assert_eq!(dubeolsik_to_qwerty("ㅜㅐㅗ"), "noh");
+    let mut t = T::new("a");
+    assert_eq!(t.feed(":ㅈ<CR>"), Effect::Save);
+    assert_eq!(t.feed(":ㅈㅂ<CR>"), Effect::SaveClose);
+    t.feed(":ㄴㄷㅅ ㄴㅈ=2<CR>");
+    assert_eq!(t.sh.options.shiftwidth, 2);
+}
+
+#[test]
+fn long_lines_stay_local_and_correct() {
+    // 아주 긴 줄에서도 줄 끝·처음·글자 묶음이 맞다
+    let mut line = "a".repeat(300_000);
+    line.push_str("e\u{301}x e\u{301}");
+    let mut t = T::new(&line);
+    t.feed("$");
+    assert_eq!(t.cur(), 300_000 + 5); // 마지막 묶음 "é" 시작
+    t.feed("h");
+    assert_eq!(t.cur(), 300_000 + 4); // 공백
+    t.feed("h");
+    assert_eq!(t.cur(), 300_000 + 3); // x
+    t.feed("h");
+    assert_eq!(t.cur(), 300_000); // e + 결합 부호
+    t.feed("l");
+    assert_eq!(t.cur(), 300_000 + 3);
+    t.feed("g_");
+    assert_eq!(t.cur(), 300_000 + 5);
+    t.feed("0");
+    assert_eq!(t.cur(), 0);
+    // 한글만 길게 (ASCII 없음)
+    let mut t = T::new(&"가".repeat(100_000));
+    t.feed("$");
+    assert_eq!(t.cur(), 299_997);
+    t.feed("h");
+    assert_eq!(t.cur(), 299_994);
+    let start = std::time::Instant::now();
+    for _ in 0..100 {
+        t.feed("l$0");
+    }
+    // 키마다 줄 전체를 훑으면 몇 초가 걸린다.
+    assert!(start.elapsed().as_millis() < 2000, "{:?}", start.elapsed());
 }

@@ -20,8 +20,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSColor, NSEvent, NSEventModifierFlags, NSGraphicsContext, NSMenuItem, NSPasteboard,
-    NSPasteboardTypeString, NSRectFill, NSRulerView, NSTextInputClient, NSView,
+    NSColor, NSCompositingOperation, NSEvent, NSEventModifierFlags, NSGraphicsContext, NSMenuItem,
+    NSPasteboard, NSPasteboardTypeString, NSRectFill, NSRectFillUsingOperation, NSRulerView,
+    NSTextInputClient, NSView,
 };
 use objc2_core_foundation::{
     CFAttributedString, CFBoolean, CFDictionary, CFMutableAttributedString, CFRange, CFRetained,
@@ -198,17 +199,26 @@ define_class!(
 
         #[unsafe(method(selectAll:))]
         fn select_all(&self, _sender: Option<&AnyObject>) {
+            if self.vi_command_line() {
+                return;
+            }
             self.change(false, Editor::select_all);
         }
 
         #[unsafe(method(undo:))]
         fn undo(&self, _sender: Option<&AnyObject>) {
+            if self.vi_command_line() {
+                return;
+            }
             self.discard_marked_text();
             self.change(true, Editor::undo);
         }
 
         #[unsafe(method(redo:))]
         fn redo(&self, _sender: Option<&AnyObject>) {
+            if self.vi_command_line() {
+                return;
+            }
             self.discard_marked_text();
             self.change(true, Editor::redo);
         }
@@ -223,6 +233,9 @@ define_class!(
 
         #[unsafe(method(cut:))]
         fn cut(&self, _sender: Option<&AnyObject>) {
+            if self.vi_command_line() {
+                return;
+            }
             let text = self.ivars().editor.borrow().selected_text();
             if !text.is_empty() {
                 set_clipboard(&text);
@@ -235,6 +248,13 @@ define_class!(
             // SAFETY: AppKit이 정의한 상수를 읽기만 한다.
             let kind = unsafe { NSPasteboardTypeString };
             if let Some(text) = NSPasteboard::generalPasteboard().stringForType(kind) {
+                // vi 명령줄이면 명령줄에 (첫 줄만).
+                if self.vi_command_line() {
+                    let text = text.to_string();
+                    let line = text.lines().next().unwrap_or("");
+                    self.with_vi(|vi| vi.command_text(line));
+                    return self.update_status();
+                }
                 self.commit_marked_text();
                 let text = text.to_string();
                 self.change(true, |e| e.paste(&text));
@@ -717,6 +737,7 @@ impl EditorView {
             f(&mut editor);
             if sync && let Some(vi) = self.ivars().vi.borrow_mut().as_mut() {
                 vi.sync(&mut editor);
+                vi.after_change(&editor, edited);
             }
             editor.take_changed_from().map(|offset| {
                 let buffer = editor.buffer();
@@ -1179,10 +1200,14 @@ impl EditorView {
         let focused = self.window().is_some_and(|w| w.isKeyWindow());
         let color = NSColor::textColor().colorWithAlphaComponent(if focused { 0.4 } else { 0.2 });
         color.setFill();
-        NSRectFill(NSRect::new(
-            NSPoint::new(PAD_X + x0, top),
-            NSSize::new(w, iv.line_height),
-        ));
+        // NSRectFill은 섞지 않고 덮어써서 글자가 가려진다. 겹쳐 그린다.
+        NSRectFillUsingOperation(
+            NSRect::new(
+                NSPoint::new(PAD_X + x0, top),
+                NSSize::new(w, iv.line_height),
+            ),
+            NSCompositingOperation::SourceOver,
+        );
     }
 
     /// 조합 중인 글자 밑줄과 커서.
