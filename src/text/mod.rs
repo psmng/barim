@@ -11,6 +11,7 @@ mod line_index;
 #[cfg(unix)]
 pub mod mapped;
 pub mod search;
+pub mod vi;
 
 pub use buffer::Buffer;
 pub use editor::{Editor, Motion, Selection};

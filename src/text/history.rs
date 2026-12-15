@@ -123,6 +123,8 @@ pub enum Change {
     /// 한꺼번에 적용한 편집 묶음 (타이핑 등). 고치기 전 문서 기준, 앞에서 뒤 순서.
     Edits(Vec<Edit>),
     Replace(Replacement),
+    /// 여러 단계를 하나로 묶은 것 (vi 명령 하나 등). 앞에서 뒤 순서로 적용한다.
+    Group(Vec<Change>),
 }
 
 #[derive(Debug)]
@@ -143,6 +145,8 @@ pub struct History {
     next_id: u64,
     /// 저장했을 때의 상태 번호.
     saved: u64,
+    /// 묶는 중이면 묶음이 시작할 때의 `undo` 길이.
+    group: Option<usize>,
 }
 
 impl History {
@@ -207,6 +211,43 @@ impl History {
             kind: Kind::Other,
             sealed: true,
             change: Change::Replace(replacement),
+            before,
+            after,
+        });
+    }
+
+    /// 지금부터 [`History::end_group`]까지의 편집을 실행 취소 한 단계로 묶는다.
+    /// 이미 묶는 중이면 아무것도 하지 않는다 (바깥 묶음에 들어간다).
+    pub fn begin_group(&mut self) {
+        if self.group.is_none() {
+            // 묶음 앞 단계에 이어 붙지 않게 한다.
+            if let Some(top) = self.undo.last_mut() {
+                top.sealed = true;
+            }
+            self.group = Some(self.undo.len());
+        }
+    }
+
+    /// 묶음을 끝낸다. 두 단계 이상이면 하나로 합친다.
+    pub fn end_group(&mut self) {
+        let Some(start) = self.group.take() else {
+            return;
+        };
+        if let Some(top) = self.undo.last_mut() {
+            top.sealed = true;
+        }
+        if self.undo.len() <= start + 1 {
+            return;
+        }
+        let steps: Vec<Step> = self.undo.drain(start..).collect();
+        let before = steps[0].before.clone();
+        let last = steps.last().expect("두 단계 이상");
+        let (id, after) = (last.id, last.after.clone());
+        self.undo.push(Step {
+            id,
+            kind: Kind::Other,
+            sealed: true,
+            change: Change::Group(steps.into_iter().map(|s| s.change).collect()),
             before,
             after,
         });

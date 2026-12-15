@@ -14,13 +14,15 @@ use std::cell::{Cell, RefCell};
 use barim::text::highlight::{Highlighter, Kind, Span, Syntax};
 use barim::text::layout::{CELL, DisplayLine, MAX_DRAW_CHARS, TAB_WIDTH, position_at};
 use barim::text::search::Searcher;
+use barim::text::vi::{self, Effect, Key, Mode as ViMode, ScrollTo, Vi};
 use barim::text::{Buffer, Editor, Motion, Selection};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSColor, NSEvent, NSEventModifierFlags, NSGraphicsContext, NSMenuItem, NSPasteboard,
-    NSPasteboardTypeString, NSRectFill, NSRulerView, NSTextInputClient, NSView,
+    NSColor, NSCompositingOperation, NSEvent, NSEventModifierFlags, NSGraphicsContext, NSMenuItem,
+    NSPasteboard, NSPasteboardTypeString, NSRectFill, NSRectFillUsingOperation, NSRulerView,
+    NSTextInputClient, NSView,
 };
 use objc2_core_foundation::{
     CFAttributedString, CFBoolean, CFDictionary, CFMutableAttributedString, CFRange, CFRetained,
@@ -33,7 +35,8 @@ use objc2_core_text::{
     kCTParagraphStyleAttributeName,
 };
 
-use super::widths;
+use super::status_bar::StatusBar;
+use super::{document, vi_mode, widths};
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSObjectProtocol, NSPoint,
     NSRange, NSRangePointer, NSRect, NSSize, NSString, NSUInteger,
@@ -78,6 +81,10 @@ pub struct Ivars {
     box_anchor: Cell<Option<(usize, usize)>>,
     /// ⌘-클릭으로 커서를 없앴으면 이어지는 드래그는 무시한다.
     ignore_drag: Cell<bool>,
+    /// vi 모드 상태. vi 모드가 꺼져 있으면 없다.
+    vi: RefCell<Option<Vi>>,
+    /// 창 아래 상태 표시줄.
+    status: RefCell<Option<StatusBar>>,
 }
 
 define_class!(
@@ -117,6 +124,9 @@ define_class!(
             // 입력기에 먼저 넘긴다. 글자는 insertText/setMarkedText로,
             // 방향키 같은 명령은 doCommandBySelector로 돌아온다.
             ime_log(format_args!("keyDown chars={:?}", event.characters().map(|c| c.to_string())));
+            if self.vi_key_down(event) {
+                return;
+            }
             self.interpretKeyEvents(&NSArray::from_slice(&[event]));
             self.log_state("after keyDown");
         }
@@ -189,17 +199,26 @@ define_class!(
 
         #[unsafe(method(selectAll:))]
         fn select_all(&self, _sender: Option<&AnyObject>) {
+            if self.vi_command_line() {
+                return;
+            }
             self.change(false, Editor::select_all);
         }
 
         #[unsafe(method(undo:))]
         fn undo(&self, _sender: Option<&AnyObject>) {
+            if self.vi_command_line() {
+                return;
+            }
             self.discard_marked_text();
             self.change(true, Editor::undo);
         }
 
         #[unsafe(method(redo:))]
         fn redo(&self, _sender: Option<&AnyObject>) {
+            if self.vi_command_line() {
+                return;
+            }
             self.discard_marked_text();
             self.change(true, Editor::redo);
         }
@@ -214,6 +233,9 @@ define_class!(
 
         #[unsafe(method(cut:))]
         fn cut(&self, _sender: Option<&AnyObject>) {
+            if self.vi_command_line() {
+                return;
+            }
             let text = self.ivars().editor.borrow().selected_text();
             if !text.is_empty() {
                 set_clipboard(&text);
@@ -226,6 +248,13 @@ define_class!(
             // SAFETY: AppKit이 정의한 상수를 읽기만 한다.
             let kind = unsafe { NSPasteboardTypeString };
             if let Some(text) = NSPasteboard::generalPasteboard().stringForType(kind) {
+                // vi 명령줄이면 명령줄에 (첫 줄만).
+                if self.vi_command_line() {
+                    let text = text.to_string();
+                    let line = text.lines().next().unwrap_or("");
+                    self.with_vi(|vi| vi.command_text(line));
+                    return self.update_status();
+                }
                 self.commit_marked_text();
                 let text = text.to_string();
                 self.change(true, |e| e.paste(&text));
@@ -250,6 +279,13 @@ define_class!(
         fn insert_text(&self, string: &AnyObject, replacement: NSRange) {
             let text = string_of(string);
             ime_log(format_args!("insertText {text:?} replacement={}", fmt_range(replacement)));
+            if self.vi_command_line() {
+                self.with_vi(|vi| match utf16_range(replacement) {
+                    Some(r) => vi.replace_command(r, &text),
+                    None => vi.command_text(&text),
+                });
+                return self.update_status();
+            }
             self.ivars().marked.replace(None);
             // macOS 한글 입력기는 밑줄 조합 대신 앞 글자를 바꿔 넣기도 한다 (ㅎ → 하 → 한).
             let range = self.doc_range_of(replacement);
@@ -262,6 +298,18 @@ define_class!(
         #[unsafe(method(doCommandBySelector:))]
         fn do_command(&self, selector: Sel) {
             ime_log(format_args!("doCommandBySelector {}", selector.name().to_string_lossy()));
+            if self.vi_command_line() {
+                let key = match selector {
+                    s if s == sel!(insertNewline:) => Some(Key::Enter),
+                    s if s == sel!(deleteBackward:) => Some(Key::Backspace),
+                    s if s == sel!(cancelOperation:) => Some(Key::Esc),
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    self.vi_key(key);
+                }
+                return;
+            }
             self.command(selector);
         }
 
@@ -273,6 +321,15 @@ define_class!(
                 fmt_range(selected),
                 fmt_range(replacement)
             ));
+            if self.vi_command_line() {
+                self.with_vi(|vi| {
+                    if let Some(r) = utf16_range(replacement) {
+                        vi.replace_command(r, "");
+                    }
+                    vi.set_marked(&text);
+                });
+                return self.update_status();
+            }
             // 바꿔 넣을 범위가 있으면 그 글자를, 없으면 선택된 글자를 지우고 조합을 시작한다.
             if let Some(range) = self.doc_range_of(replacement) {
                 self.change(true, |e| e.replace_range(range, ""));
@@ -292,6 +349,9 @@ define_class!(
 
         #[unsafe(method(selectedRange))]
         fn selected_range(&self) -> NSRange {
+            if let Some(len) = self.vi_command_len() {
+                return NSRange::new(len, 0);
+            }
             let (start, len) = self.line_local_selection();
             ime_log(format_args!("selectedRange -> {start},{len}"));
             NSRange::new(start, len)
@@ -301,6 +361,14 @@ define_class!(
         fn marked_range(&self) -> NSRange {
             let len = self.ivars().marked.borrow().as_ref().map(|m| m.text.encode_utf16().count());
             ime_log(format_args!("markedRange (marked utf16 len {len:?})"));
+            if let Some(start) = self.vi_command_len() {
+                let marked = self.vi_marked_len();
+                return if marked > 0 {
+                    NSRange::new(start, marked)
+                } else {
+                    NSRange::new(NSNotFound as NSUInteger, 0)
+                };
+            }
             match len {
                 Some(len) => NSRange::new(self.line_local_selection().0, len),
                 None => NSRange::new(NSNotFound as NSUInteger, 0),
@@ -309,7 +377,11 @@ define_class!(
 
         #[unsafe(method(hasMarkedText))]
         fn has_marked_text(&self) -> bool {
-            self.ivars().marked.borrow().is_some()
+            if self.vi_command_line() {
+                self.vi_marked_len() > 0
+            } else {
+                self.ivars().marked.borrow().is_some()
+            }
         }
 
         #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
@@ -319,7 +391,20 @@ define_class!(
             actual: NSRangePointer,
         ) -> Option<Retained<NSAttributedString>> {
             ime_log(format_args!("attributedSubstring {}", fmt_range(range)));
-            self.substring_for(range, actual)
+            if self.vi_command_line() {
+                let line = self.with_vi(|vi| vi.command_line().to_string()).unwrap_or_default();
+                let units: Vec<u16> = line.encode_utf16().collect();
+                let start = range.location.min(units.len());
+                let end = (range.location + range.length).min(units.len());
+                if !actual.is_null() {
+                    // SAFETY: AppKit이 준 유효한 포인터.
+                    unsafe { *actual = NSRange::new(start, end - start) };
+                }
+                let text = String::from_utf16_lossy(&units[start..end]);
+                Some(NSAttributedString::from_nsstring(&NSString::from_str(&text)))
+            } else {
+                self.substring_for(range, actual)
+            }
         }
 
         #[unsafe(method_id(validAttributesForMarkedText))]
@@ -392,6 +477,8 @@ impl EditorView {
             content_width: Cell::new(0.0),
             box_anchor: Cell::new(None),
             ignore_drag: Cell::new(false),
+            vi: RefCell::new(None),
+            status: RefCell::new(None),
         };
         let this = Self::alloc(mtm).set_ivars(ivars);
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(100.0, 100.0));
@@ -409,6 +496,9 @@ impl EditorView {
         iv.marked.replace(None);
         iv.highlighter.replace(None);
         iv.editor.replace(Editor::new(buffer));
+        if let Some(vi) = iv.vi.borrow_mut().as_mut() {
+            *vi = Vi::new();
+        }
         self.update_frame_size();
         self.update_ruler_thickness();
         // 문서 맨 앞으로. scrollPoint(0,0)는 클립 뷰의 여백(줄 번호 폭)을 무시하고
@@ -636,9 +726,19 @@ impl EditorView {
 
     /// 편집 상태를 바꾸고 화면을 갱신한다. `edited`면 문서 내용이 바뀐 것.
     fn change(&self, edited: bool, f: impl FnOnce(&mut Editor)) {
+        self.apply_edit(edited, true, f);
+    }
+
+    /// [`EditorView::change`]의 본체. `sync`면 바뀐 커서를 vi 모드에 알린다
+    /// (마우스·메뉴로 바뀐 경우. vi가 직접 바꾼 경우는 아니다).
+    fn apply_edit(&self, edited: bool, sync: bool, f: impl FnOnce(&mut Editor)) {
         let changed_from = {
             let mut editor = self.ivars().editor.borrow_mut();
             f(&mut editor);
+            if sync && let Some(vi) = self.ivars().vi.borrow_mut().as_mut() {
+                vi.sync(&mut editor);
+                vi.after_change(&editor, edited);
+            }
             editor.take_changed_from().map(|offset| {
                 let buffer = editor.buffer();
                 buffer.line_of_offset(offset.min(buffer.len()))
@@ -649,7 +749,9 @@ impl EditorView {
         {
             h.invalidate_from(line);
         }
-        if edited {
+        // 내용이 실제로 바뀐 때만 폭을 다시 잰다 (vi 이동 키는 편집이 아니다.
+        // 아주 긴 줄에서 키마다 줄 전체 폭을 재면 느리다).
+        if edited && changed_from.is_some() {
             self.grow_width_for_caret_line();
             self.update_frame_size();
             self.update_ruler_thickness();
@@ -662,6 +764,7 @@ impl EditorView {
 
     /// 다시 그리고, 필요하면 커서가 보이게 스크롤한다.
     fn refresh(&self, reveal_caret: bool) {
+        self.update_status();
         self.setNeedsDisplay(true);
         if let Some(ruler) = self.ruler() {
             ruler.setNeedsDisplay(true);
@@ -788,8 +891,15 @@ impl EditorView {
         let units = {
             let editor = iv.editor.borrow();
             let buffer = editor.buffer();
+            // 그리는 폭은 MAX_DRAW_CHARS 칸에서 자르므로 줄 앞쪽만 재면 된다
+            // (아주 긴 줄에서 편집할 때마다 줄 전체를 복사하지 않게).
             let width_of = |offset: usize| {
-                position_at(&buffer.line(buffer.line_of_offset(offset)), usize::MAX)
+                let r = buffer.line_range(buffer.line_of_offset(offset));
+                let mut end = r.end.min(r.start + MAX_DRAW_CHARS * 4);
+                while end < r.end && !buffer.is_char_boundary(end) {
+                    end += 1;
+                }
+                position_at(&buffer.slice(r.start..end), usize::MAX)
             };
             // 커서가 아주 많으면(수십만 줄 박스 등) 앞쪽 일부와 주 커서만 본다.
             editor
@@ -956,6 +1066,17 @@ impl EditorView {
         let lh = iv.line_height;
         let line_count = iv.editor.borrow().buffer().line_count();
         let (head_line, _) = self.head_position();
+        // vi 노멀·비주얼 모드면 커서는 글자 위의 네모 (줄, 줄 안 위치).
+        let block: Option<(usize, usize)> = iv.vi.borrow().as_ref().and_then(|vi| {
+            if matches!(vi.mode(), ViMode::Insert) {
+                return None;
+            }
+            let editor = iv.editor.borrow();
+            let buffer = editor.buffer();
+            let at = vi.cursor(&editor).min(buffer.len());
+            let line = buffer.line_of_offset(at);
+            Some((line, at - buffer.line_start(line)))
+        });
         let first = ((dirty.origin.y - PAD_Y) / lh).floor().max(0.0) as usize;
         let end = ((dirty.origin.y + dirty.size.height - PAD_Y) / lh)
             .ceil()
@@ -1044,10 +1165,58 @@ impl EditorView {
                     ));
                 }
             }
-            if line == head_line {
-                self.draw_caret_decorations(&display, &ct_line, top);
+            match block {
+                // vi 노멀·비주얼 모드: 주 커서는 네모로.
+                Some((block_line, byte)) if block_line == line => {
+                    self.draw_block_cursor(&display, &ct_line, byte, top);
+                }
+                Some(_) => {}
+                None if line == head_line => {
+                    self.draw_caret_decorations(&display, &ct_line, top);
+                }
+                None => {}
             }
         }
+    }
+
+    /// vi 노멀 모드 커서: 글자를 덮는 반투명 네모 (줄 끝이면 한 칸).
+    fn draw_block_cursor(&self, display: &DisplayLine, ct_line: &CTLine, byte: usize, top: f64) {
+        let iv = self.ivars();
+        let a = display.utf16_at(byte);
+        let x0 = x_at(ct_line, a);
+        let next = display.text.encode_utf16().count().min(a + 1);
+        // 글자 묶음 끝까지 (한글·이모지는 넓다).
+        let text_after: String = String::from_utf16_lossy(
+            &display
+                .text
+                .encode_utf16()
+                .skip(a)
+                .take(16)
+                .collect::<Vec<u16>>(),
+        );
+        let cluster_units = barim::text::layout::clusters(&text_after)
+            .next()
+            .map_or(0, |(_, e, ..)| text_after[..e].encode_utf16().count());
+        let b = if cluster_units > 0 {
+            a + cluster_units
+        } else {
+            next
+        };
+        let mut w = x_at(ct_line, b) - x0;
+        if w <= 0.5 {
+            w = iv.char_width;
+        }
+        let focused = self.window().is_some_and(|w| w.isKeyWindow());
+        let color = NSColor::textColor().colorWithAlphaComponent(if focused { 0.4 } else { 0.2 });
+        color.setFill();
+        // NSRectFill은 섞지 않고 덮어써서 글자가 가려진다. 겹쳐 그린다.
+        NSRectFillUsingOperation(
+            NSRect::new(
+                NSPoint::new(PAD_X + x0, top),
+                NSSize::new(w, iv.line_height),
+            ),
+            NSCompositingOperation::SourceOver,
+        );
     }
 
     /// 조합 중인 글자 밑줄과 커서.
@@ -1231,5 +1400,290 @@ pub(super) fn measure_width(text: &str, attributes: &CFDictionary<CFString, CFTy
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         )
+    }
+}
+
+// ── vi 모드 ────────────────────────────────────────────
+
+/// vi가 쓰는 플랫폼 기능: 클립보드, 보이는 줄.
+struct ViewHost<'a> {
+    view: &'a EditorView,
+}
+
+impl vi::Host for ViewHost<'_> {
+    fn clipboard(&mut self) -> Option<String> {
+        // SAFETY: AppKit이 정의한 상수를 읽기만 한다.
+        let kind = unsafe { NSPasteboardTypeString };
+        NSPasteboard::generalPasteboard()
+            .stringForType(kind)
+            .map(|s| s.to_string())
+    }
+
+    fn set_clipboard(&mut self, text: &str) {
+        set_clipboard(text);
+    }
+
+    fn visible_lines(&self) -> std::ops::Range<usize> {
+        let iv = self.view.ivars();
+        let rect = self.view.visibleRect();
+        let lh = iv.line_height;
+        let first = ((rect.origin.y - PAD_Y) / lh).ceil().max(0.0) as usize;
+        let last = ((rect.origin.y + rect.size.height - PAD_Y) / lh)
+            .floor()
+            .max(0.0) as usize;
+        first..last.max(first + 1)
+    }
+}
+
+/// 입력기가 준 UTF-16 범위 (없음 표시면 None).
+fn utf16_range(range: NSRange) -> Option<std::ops::Range<usize>> {
+    (range.location != NSNotFound as NSUInteger)
+        .then(|| range.location..range.location + range.length)
+}
+
+impl EditorView {
+    /// 창 아래 상태 표시줄을 붙인다.
+    pub fn set_status_bar(&self, bar: StatusBar) {
+        self.ivars().status.replace(Some(bar));
+        self.update_status();
+    }
+
+    /// vi 모드를 켜거나 끈다.
+    pub fn set_vi(&self, on: bool) {
+        let iv = self.ivars();
+        if on == iv.vi.borrow().is_some() {
+            return;
+        }
+        self.commit_marked_text();
+        if on {
+            let mut vi = Vi::new();
+            vi.sync(&mut iv.editor.borrow_mut());
+            iv.vi.replace(Some(vi));
+        } else {
+            // 입력 중이었으면 묶음을 닫는다.
+            iv.vi.replace(None);
+            iv.editor.borrow_mut().end_group();
+        }
+        self.refresh(false);
+    }
+
+    fn with_vi<R>(&self, f: impl FnOnce(&mut Vi) -> R) -> Option<R> {
+        self.ivars().vi.borrow_mut().as_mut().map(f)
+    }
+
+    fn vi_mode(&self) -> Option<ViMode> {
+        self.ivars().vi.borrow().as_ref().map(Vi::mode)
+    }
+
+    fn vi_command_line(&self) -> bool {
+        self.vi_mode() == Some(ViMode::CommandLine)
+    }
+
+    /// 명령줄 모드면 명령줄 글자의 UTF-16 길이.
+    fn vi_command_len(&self) -> Option<usize> {
+        self.ivars().vi.borrow().as_ref().and_then(|vi| {
+            (vi.mode() == ViMode::CommandLine).then(|| vi.command_line().encode_utf16().count())
+        })
+    }
+
+    /// 명령줄에서 조합 중인 글자의 UTF-16 길이.
+    fn vi_marked_len(&self) -> usize {
+        self.with_vi(|vi| vi.marked().encode_utf16().count())
+            .unwrap_or(0)
+    }
+
+    /// vi 모드에서 키를 처리했으면 true (아니면 입력기로 넘긴다).
+    fn vi_key_down(&self, event: &NSEvent) -> bool {
+        let Some(mode) = self.vi_mode() else {
+            return false;
+        };
+        let ctrl = event
+            .modifierFlags()
+            .contains(NSEventModifierFlags::Control);
+        match mode {
+            ViMode::Normal | ViMode::Visual(_) => {
+                if let Some(key) = vi_mode::key_of(event) {
+                    self.vi_key(key);
+                    return true;
+                }
+                // ⌘ 조합은 원래대로 (⌘← 등). 그 밖에 모르는 키는 글자가
+                // 문서에 들어가지 않게 삼킨다.
+                !event
+                    .modifierFlags()
+                    .contains(NSEventModifierFlags::Command)
+            }
+            ViMode::Insert => {
+                if vi_mode::is_escape(event) {
+                    self.commit_marked_text();
+                    // 한글 입력기는 밑줄 없이 조합하기도 하므로 (ㅎ→하→한)
+                    // 조합 상태를 늘 비운다. 안 그러면 다음 입력 때 앞 글자를 고쳐 쓴다.
+                    if let Some(ctx) = self.inputContext() {
+                        ctx.discardMarkedText();
+                    }
+                    self.vi_key(Key::Esc);
+                    return true;
+                }
+                // 입력 모드의 Ctrl-w (단어 지우기), Ctrl-u (줄 앞까지 지우기)
+                if ctrl
+                    && self.ivars().marked.borrow().is_none()
+                    && let Some(Key::Ctrl(c @ ('w' | 'u'))) = vi_mode::key_of(event)
+                {
+                    self.vi_key(Key::Ctrl(c));
+                    return true;
+                }
+                false
+            }
+            ViMode::CommandLine => {
+                let composing = self.vi_marked_len() > 0;
+                if vi_mode::is_escape(event) {
+                    if let Some(ctx) = self.inputContext() {
+                        ctx.discardMarkedText();
+                    }
+                    self.with_vi(|vi| vi.set_marked(""));
+                    self.vi_key(Key::Esc);
+                    return true;
+                }
+                if composing {
+                    return false;
+                }
+                let key = match (event.keyCode(), vi_mode::key_of(event)) {
+                    (36 | 76, _) => Some(Key::Enter),
+                    (51, _) => Some(Key::Backspace),
+                    (_, Some(k @ Key::Ctrl('w' | 'u' | 'h'))) => Some(k),
+                    _ => None,
+                };
+                match key {
+                    Some(key) => {
+                        self.vi_key(key);
+                        true
+                    }
+                    None => false,
+                }
+            }
+        }
+    }
+
+    /// vi에 키 하나를 보내고 결과를 화면과 문서에 반영한다.
+    fn vi_key(&self, key: Key) {
+        let Some(mut vi) = self.ivars().vi.take() else {
+            return;
+        };
+        let mut effect = Effect::None;
+        self.apply_edit(true, false, |editor| {
+            let mut host = ViewHost { view: self };
+            effect = vi_mode::with_shared(|sh| {
+                let before = sh.options.clone();
+                let effect = vi.key(sh, editor, &mut host, key);
+                if sh.options != before {
+                    vi_mode::save_options(&sh.options);
+                }
+                effect
+            });
+        });
+        self.ivars().vi.replace(Some(vi));
+        self.vi_effect(effect);
+        self.refresh(true);
+    }
+
+    fn vi_effect(&self, effect: Effect) {
+        let doc = || document::for_editor(self);
+        match effect {
+            Effect::None => {}
+            Effect::Beep => objc2_app_kit::NSBeep(),
+            Effect::Save => {
+                if let Some(doc) = doc()
+                    && doc.save(false)
+                {
+                    self.with_vi(|vi| vi.notify("저장했습니다", false));
+                }
+            }
+            Effect::SaveClose => {
+                if let Some(doc) = doc()
+                    && doc.save(false)
+                {
+                    doc.window().close();
+                }
+            }
+            Effect::Close { force: true } => {
+                if let Some(doc) = doc() {
+                    doc.window().close();
+                }
+            }
+            Effect::Close { force: false } => {
+                if let Some(window) = self.window() {
+                    window.performClose(None);
+                }
+            }
+            Effect::Scroll(to) => {
+                let caret = self.caret_rect();
+                let visible = self.visibleRect();
+                let y = match to {
+                    ScrollTo::Top => caret.origin.y - PAD_Y,
+                    ScrollTo::Center => {
+                        caret.origin.y - (visible.size.height - caret.size.height) / 2.0
+                    }
+                    ScrollTo::Bottom => {
+                        caret.origin.y + caret.size.height - visible.size.height + PAD_Y
+                    }
+                };
+                self.scroll_to_y(y);
+            }
+            Effect::ScrollLines(n) => {
+                let y = self.visibleRect().origin.y + n as f64 * self.ivars().line_height;
+                self.scroll_to_y(y);
+            }
+        }
+    }
+
+    fn scroll_to_y(&self, y: f64) {
+        let visible = self.visibleRect();
+        let max = (self.frame().size.height - visible.size.height).max(0.0);
+        let y = y.clamp(0.0, max);
+        if let Some(clip) = self.enclosingScrollView().map(|s| s.contentView()) {
+            clip.scrollToPoint(NSPoint::new(visible.origin.x, y));
+            if let Some(scroll) = self.enclosingScrollView() {
+                scroll.reflectScrolledClipView(&clip);
+            }
+        }
+    }
+
+    /// 상태 표시줄 글을 지금 상태에 맞춘다.
+    fn update_status(&self) {
+        let iv = self.ivars();
+        let status = iv.status.borrow();
+        let Some(bar) = status.as_ref() else {
+            return;
+        };
+        let (left, error) = match iv.vi.borrow().as_ref().map(Vi::status) {
+            Some(st) => match (st.command, st.message) {
+                (Some(cmd), _) => (format!("{cmd}▏"), false),
+                (None, Some((msg, err))) => (msg, err),
+                (None, None) => (
+                    format!("{}    {}", st.mode, st.keys).trim().to_string(),
+                    false,
+                ),
+            },
+            None => (String::new(), false),
+        };
+        bar.set_left(&left, error);
+        let editor = iv.editor.borrow();
+        let buffer = editor.buffer();
+        let head = editor.head();
+        let line = buffer.line_of_offset(head);
+        let start = buffer.line_start(line);
+        // 아주 긴 줄에서는 칸을 세지 않는다 (키마다 수 MB를 훑지 않도록).
+        let right = if head - start <= 64 << 10 {
+            let col = barim::text::layout::clusters(&buffer.slice(start..head)).count();
+            format!("줄 {}, 칸 {}", line + 1, col + 1)
+        } else {
+            format!("줄 {}", line + 1)
+        };
+        let sels = editor.selections().len();
+        let right = if sels > 1 {
+            format!("커서 {sels}개   {right}")
+        } else {
+            right
+        };
+        bar.set_right(&right);
     }
 }

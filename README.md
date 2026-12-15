@@ -7,6 +7,7 @@
 - 인코딩: UTF-8(BOM), UTF-16, CP949(EUC-KR), Shift_JIS, EUC-JP, Latin-1
 - 구문 강조: Rust, C/C++, JS/TS, Python, Go, Java, 셸, JSON, TOML/INI, YAML, SQL
 - 박스(열) 선택과 다중 커서
+- vi 모드 (편집 > vi 모드)
 
 ## 단축키 (기본 편집 외)
 
@@ -18,6 +19,19 @@
 | 같은 단어 다음 위치도 선택 | ⌘D |
 | 주 커서만 남기기 | Esc |
 | 찾기 / 다음 / 이전 / 선택으로 찾기 | ⌘F / ⌘G / ⇧⌘G / ⌘E |
+
+## vi 모드
+
+편집 > vi 모드로 켜고 끈다 (다음 실행에도 기억). 창 아래 상태 표시줄에 모드, 입력 중인 키, 명령줄이 보인다.
+노멀 모드의 키는 자판 위치로 읽으므로 한글 입력기를 켠 채로 `ㅓ`를 눌러도 `j`로 움직인다.
+
+- 이동: `h j k l` `w b e ge W B E gE` `0 ^ $ g_` `f F t T ; ,` `gg G {n}G` `{ }` `%` `H M L` `Ctrl-d/u/f/b/e/y`
+- 연산자: `d c y > < ~ g~ gu gU` + 이동·텍스트 객체 (`iw aw iW aW i" a' i( a{ i[ a< ip ap` 등), `dd cc yy`, 숫자 반복 (`3dw`, `d3w`)
+- 그 밖: `x X D C Y s S r J gJ p P u Ctrl-r .` `i a I A o O` `m{a-z}` `` `{a-z} '{a-z} ``
+- 비주얼: `v V Ctrl-v`, 박스에서 `I A c`로 여러 줄에 한 번에 넣기
+- 레지스터: `"a`–`"z`(대문자는 덧붙이기), `"0`–`"9`, `"-`, `"_`, `"+`/`"*`(시스템 클립보드)
+- 찾기: `/ ? n N * #`
+- 명령: `:w :q :q! :wq :x :{줄} :$ :u :red :noh`, `:set ic scs et sw=4 cb=unnamed` (설정은 기억)
 
 ## 빌드
 
