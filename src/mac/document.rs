@@ -280,29 +280,6 @@ impl Document {
         }
     }
 
-    /// 저장하려는 파일이 이 창에서 마지막으로 본 뒤 바깥에서 바뀌었으면 덮어쓸지 묻는다.
-    /// 다른 파일에 저장하거나, 바뀌지 않았거나, 이미 "내 것 유지"를 골랐으면 묻지 않는다.
-    fn confirm_overwrite(&self, path: &Path) -> bool {
-        let iv = self.ivars();
-        if self.path().as_deref() != Some(path) {
-            return true;
-        }
-        let (Some(known), Ok(now)) = (iv.stamp.get(), Stamp::of(path)) else {
-            return true;
-        };
-        if now == known {
-            return true;
-        }
-        let message = format!("“{}”이(가) 다른 프로그램에서 바뀌었습니다.", self.display_name());
-        let detail = "저장하면 바깥에서 바꾼 내용을 이 창의 글로 덮어씁니다.";
-        let choice = alert(self.mtm(), &message, detail, &["덮어쓰기", "취소"]);
-        if choice == NSAlertFirstButtonReturn {
-            return true;
-        }
-        // 취소: 창으로 돌아올 때처럼 다시 읽을지 고를 수 있게 둔다.
-        false
-    }
-
     /// 바깥에서 파일을 바꾸거나 지웠는지 본다. 고친 것이 없으면 조용히 다시 읽고,
     /// 있으면 어느 쪽을 남길지 묻는다. 지워졌으면 알리고 저장할 것이 있는 것으로 둔다.
     pub fn check_disk(&self) {
@@ -373,7 +350,8 @@ impl Document {
         }
     }
 
-    /// 저장한다. 경로가 없거나 `ask_path`면 저장 창을 띄운다. 저장했으면 true.
+    /// 저장한다. 경로가 없거나 `ask_path`면 저장 창을 띄운다. 저장했으면 true
+    /// (바깥에서 바뀐 파일을 다시 읽기로 해서 저장할 것이 없어진 때도 true).
     pub fn save(&self, ask_path: bool) -> bool {
         let current = self.path();
         let path = match current {
@@ -383,39 +361,101 @@ impl Document {
                 None => return false,
             },
         };
+        let iv = self.ivars();
+        // 저장하는 동안에는 (경고창이 닫혀 창이 다시 key가 되어도) 바깥 변경을 따로
+        // 묻지 않는다. 같은 변경을 두 번 물어 고친 글을 버리게 될 수 있다.
+        let was_checking = iv.checking.replace(true);
+        let saved = match self.before_write(&path) {
+            BeforeWrite::Write => self.write_to(path),
+            BeforeWrite::Reloaded => true,
+            BeforeWrite::Cancel => false,
+        };
+        iv.checking.set(was_checking);
+        saved
+    }
 
-        if !self.confirm_overwrite(&path) {
-            return false;
+    /// 저장하려는 파일이 이 창에서 마지막으로 본 뒤 바깥에서 바뀌었는지 본다.
+    /// 다른 파일에 저장하거나, 바뀌지 않았거나, 이미 "내 것 유지"를 골랐으면 그냥 쓴다.
+    /// 이 창에서 고친 것이 없으면 조용히 다시 읽고, 있으면 묻는다.
+    fn before_write(&self, path: &Path) -> BeforeWrite {
+        let iv = self.ivars();
+        if self.path().as_deref() != Some(path) {
+            return BeforeWrite::Write;
         }
-        let editor = self.editor();
-        let encoding = self.ivars().encoding.get();
-        let written = editor.with_editor(|e| file::save(&path, e.buffer(), encoding, &CfCodec));
-        if let Err(err) = written {
-            if file::is_unrepresentable(&err) {
-                let message = format!("{}에 없는 글자가 있어 저장할 수 없습니다.", encoding.name());
-                let detail = "UTF-8로 저장하면 모든 글자를 저장할 수 있습니다.";
-                let choice = alert(self.mtm(), &message, detail, &["UTF-8로 저장", "취소"]);
-                if choice == NSAlertFirstButtonReturn {
-                    self.ivars().encoding.set(Encoding::Utf8);
-                    self.ivars().path.replace(Some(path));
-                    return self.save(false);
-                }
-                return false;
+        let (Some(known), Ok(now)) = (iv.stamp.get(), Stamp::of(path)) else {
+            return BeforeWrite::Write;
+        };
+        if now == known {
+            return BeforeWrite::Write;
+        }
+        let reloaded = |doc: &Self| {
+            iv.stamp.set(Some(now));
+            if doc.reload_from_disk(path) {
+                BeforeWrite::Reloaded
+            } else {
+                iv.stamp.set(Some(known));
+                BeforeWrite::Cancel
             }
-            let message = format!("“{}”을(를) 저장할 수 없습니다.", path.display());
-            alert(self.mtm(), &message, &err.to_string(), &["확인"]);
-            return false;
+        };
+        if !self.is_dirty() {
+            return reloaded(self);
+        }
+        let message = format!("“{}”이(가) 다른 프로그램에서 바뀌었습니다.", self.display_name());
+        let detail = "덮어쓰면 바깥에서 바꾼 내용이, 다시 읽으면 이 창에서 고친 내용이 사라집니다.";
+        let choice = alert(self.mtm(), &message, detail, &["덮어쓰기", "취소", "다시 읽기"]);
+        if choice == NSAlertFirstButtonReturn {
+            BeforeWrite::Write
+        } else if choice == NSAlertSecondButtonReturn {
+            // 이 창의 글을 둔다: 돌아올 때 또 묻지 않고, 저장할 것이 있는 것으로 둔다.
+            iv.stamp.set(Some(now));
+            iv.kept_mine.set(true);
+            self.update_title();
+            BeforeWrite::Cancel
+        } else {
+            let result = reloaded(self);
+            self.update_title();
+            result
+        }
+    }
+
+    /// `path`에 쓴다. 지금 인코딩에 없는 글자가 있으면 UTF-8로 쓸지 묻는다. 썼으면 true.
+    fn write_to(&self, path: PathBuf) -> bool {
+        let iv = self.ivars();
+        let editor = self.editor();
+        let mut encoding = iv.encoding.get();
+        loop {
+            let written =
+                editor.with_editor(|e| file::save(&path, e.buffer(), encoding, &CfCodec));
+            match written {
+                Ok(()) => break,
+                Err(err) if file::is_unrepresentable(&err) => {
+                    let message =
+                        format!("{}에 없는 글자가 있어 저장할 수 없습니다.", encoding.name());
+                    let detail = "UTF-8로 저장하면 모든 글자를 저장할 수 있습니다.";
+                    let choice = alert(self.mtm(), &message, detail, &["UTF-8로 저장", "취소"]);
+                    if choice != NSAlertFirstButtonReturn {
+                        return false;
+                    }
+                    encoding = Encoding::Utf8;
+                    iv.encoding.set(encoding);
+                }
+                Err(err) => {
+                    let message = format!("“{}”을(를) 저장할 수 없습니다.", path.display());
+                    alert(self.mtm(), &message, &err.to_string(), &["확인"]);
+                    return false;
+                }
+            }
         }
         editor.mark_saved();
         let path = std::fs::canonicalize(&path).unwrap_or(path);
-        self.ivars().stamp.set(Stamp::of(&path).ok());
-        self.ivars().missing.set(false);
-        self.ivars().kept_mine.set(false);
+        iv.stamp.set(Stamp::of(&path).ok());
+        iv.missing.set(false);
+        iv.kept_mine.set(false);
         recent_menu::note(&path);
         // 다른 이름으로 저장하면 확장자가 바뀌어 언어가 달라질 수 있다.
-        self.editor().set_syntax(Syntax::for_path(&path));
-        self.ivars().path.replace(Some(path));
-        self.ivars().saved_encoding.set(encoding);
+        editor.set_syntax(Syntax::for_path(&path));
+        iv.path.replace(Some(path));
+        iv.saved_encoding.set(encoding);
         self.update_title();
         true
     }
@@ -476,6 +516,16 @@ impl Document {
             let _ = Retained::autorelease_ptr(doc);
         }
     }
+}
+
+/// 저장 전에 바깥 변경을 본 결과.
+enum BeforeWrite {
+    /// 쓴다.
+    Write,
+    /// 디스크 내용으로 다시 읽었다 (쓸 것이 없다).
+    Reloaded,
+    /// 쓰지 않는다.
+    Cancel,
 }
 
 /// 인코딩 메뉴 항목의 tag → 인코딩.

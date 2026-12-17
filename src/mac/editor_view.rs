@@ -694,9 +694,17 @@ impl EditorView {
     pub fn reload_buffer(&self, buffer: Buffer) {
         let head = self.ivars().editor.borrow().head();
         let top = self.top_anchor();
+        let visible = self.visibleRect();
+        let caret = self.caret_rect();
+        let caret_shown = caret.origin.y >= visible.origin.y
+            && caret.origin.y + caret.size.height <= visible.origin.y + visible.size.height;
         self.set_buffer(buffer);
         self.apply_edit(false, true, |e| e.set_cursor(head, false));
         self.restore_top(top);
+        // 보던 커서 줄이 맨 아래에서 반쯤 잘리지 않게 (맨 위를 줄 경계에 맞추므로).
+        if caret_shown {
+            self.scrollRectToVisible(self.caret_rect());
+        }
         self.refresh(false);
     }
 
