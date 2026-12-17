@@ -420,7 +420,7 @@ impl Vi {
             }
             Key::Char(c) => ed.insert(c.encode_utf8(&mut [0; 4])),
             Key::Tab => ed.insert("\t"),
-            Key::Enter => ed.insert_newline(),
+            Key::Enter => ed.break_line(false),
             Key::Backspace | Key::Ctrl('h') => ed.delete_backward(),
             Key::Delete => ed.delete_forward(),
             Key::Ctrl('w') => ed.delete_word_backward(),

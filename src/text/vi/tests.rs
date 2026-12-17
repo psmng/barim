@@ -808,6 +808,10 @@ fn fuzz_keys() {
         let text = texts[rnd(texts.len())];
         let mut t = T::new(text);
         let mut log = String::new();
+        if rnd(2) == 0 {
+            t.ed.set_auto_indent(true);
+            log.push_str("[ai]");
+        }
         // 가끔 여러 곳 선택으로 시작
         if rnd(4) == 0 && t.ed.buffer().len() > 4 {
             let len = t.ed.buffer().len();
@@ -861,6 +865,8 @@ fn fuzz_keys() {
                 log.push_str("[ins]");
             } else if choice < 3 {
                 log.push_str(&format!("[cur {p} {ext}]"));
+            } else if choice < 6 {
+                log.push_str(&format!("[line op {} {ext}]", p % 7));
             }
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if t.vi.mode() == Mode::Insert && choice < 15 {
@@ -870,6 +876,19 @@ fn fuzz_keys() {
                     t.ed.set_cursor(p, ext);
                     t.vi.sync(&mut t.ed);
                     t.vi.after_change(&t.ed, false);
+                } else if choice < 6 {
+                    // 메뉴의 줄 편집 (vi 모드에서도 쓸 수 있다)
+                    match p % 7 {
+                        0 => drop(t.ed.indent_lines()),
+                        1 => drop(t.ed.outdent_lines()),
+                        2 => drop(t.ed.toggle_comment("//")),
+                        3 => t.ed.duplicate_lines(),
+                        4 => drop(t.ed.move_lines(ext)),
+                        5 => drop(t.ed.convert_newlines(if ext { "\r\n" } else { "\n" })),
+                        _ => t.ed.go_to_line(p % 5, p % 3),
+                    }
+                    t.vi.sync(&mut t.ed);
+                    t.vi.after_change(&t.ed, true);
                 } else {
                     t.feed(k);
                 }

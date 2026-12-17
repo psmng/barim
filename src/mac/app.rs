@@ -23,7 +23,7 @@ use super::codec::CfCodec;
 use super::document::{self, Document, alert};
 use super::find_panel::FindPanel;
 use super::mapper::SnapshotMapper;
-use super::{menu, recent_menu, vi_mode};
+use super::{menu, prefs, recent_menu, vi_mode};
 
 #[derive(Default)]
 struct Ivars {
@@ -190,9 +190,27 @@ define_class!(
             }
         }
 
+        /// 편집 > 자동 들여쓰기: 모든 문서에서 켜고 끈다 (설정에 기억).
+        #[unsafe(method(toggleAutoIndent:))]
+        fn toggle_auto_indent(&self, _sender: Option<&AnyObject>) {
+            let on = !prefs::auto_indent();
+            prefs::set_auto_indent(on);
+            for doc in document::all() {
+                doc.editor().set_auto_indent(on);
+            }
+        }
+
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
             match item.action() {
+                Some(s) if s == sel!(toggleAutoIndent:) => {
+                    item.setState(if prefs::auto_indent() {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                    true
+                }
                 Some(s) if s == sel!(toggleViMode:) => {
                     item.setState(if vi_mode::enabled() {
                         NSControlStateValueOn

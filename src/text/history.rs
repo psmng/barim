@@ -221,6 +221,11 @@ pub enum Change {
     Edits(Vec<Edit>),
     Replace(Replacement),
     Spans(Spans),
+    /// 문서 줄바꿈 방식 바꾸기 (LF ↔ CRLF). 바꾼 글자는 앞의 [`Change::Spans`]에 있다.
+    Newline {
+        from: &'static str,
+        to: &'static str,
+    },
     /// 여러 단계를 하나로 묶은 것 (vi 명령 하나 등). 앞에서 뒤 순서로 적용한다.
     Group(Vec<Change>),
 }
@@ -327,6 +332,28 @@ impl History {
             kind: Kind::Other,
             sealed: true,
             change: Change::Spans(spans),
+            before,
+            after,
+        });
+    }
+
+    /// 줄바꿈 변환을 한 단계로 기록한다: 줄 끝 글자 바꾸기 + 문서 줄바꿈 방식.
+    pub fn record_newline(
+        &mut self,
+        mut spans: Spans,
+        from: &'static str,
+        to: &'static str,
+        before: Cursors,
+        after: Cursors,
+    ) {
+        spans.shrink();
+        self.redo.clear();
+        self.next_id += 1;
+        self.undo.push(Step {
+            id: self.next_id,
+            kind: Kind::Other,
+            sealed: true,
+            change: Change::Group(vec![Change::Spans(spans), Change::Newline { from, to }]),
             before,
             after,
         });

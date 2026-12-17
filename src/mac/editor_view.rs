@@ -20,9 +20,10 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSColor, NSCompositingOperation, NSEvent, NSEventModifierFlags, NSGraphicsContext, NSMenuItem,
+    NSAlert, NSAlertFirstButtonReturn, NSColor, NSCompositingOperation, NSControlStateValueOff,
+    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSGraphicsContext, NSMenuItem,
     NSPasteboard, NSPasteboardTypeString, NSRectFill, NSRectFillUsingOperation, NSRulerView,
-    NSTextInputClient, NSView,
+    NSTextField, NSTextInputClient, NSView,
 };
 use objc2_core_foundation::{
     CFAttributedString, CFBoolean, CFDictionary, CFMutableAttributedString, CFRange, CFRetained,
@@ -36,11 +37,29 @@ use objc2_core_text::{
 };
 
 use super::status_bar::StatusBar;
-use super::{document, vi_mode, widths};
+use super::{document, prefs, vi_mode, widths};
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSObjectProtocol, NSPoint,
-    NSRange, NSRangePointer, NSRect, NSSize, NSString, NSUInteger,
+    NSRange, NSRangePointer, NSRect, NSSize, NSString, NSUInteger, ns_string,
 };
+
+/// 새 문서 편집 상태 (설정 반영).
+fn new_editor(buffer: Buffer) -> Editor {
+    let mut editor = Editor::new(buffer);
+    editor.set_auto_indent(prefs::auto_indent());
+    editor
+}
+
+/// "줄" 또는 "줄:칸" (앞뒤 공백 무시). 칸이 없으면 1.
+fn parse_line_column(text: &str) -> Option<(usize, usize)> {
+    let mut parts = text.trim().splitn(2, [':', ',', ' ']);
+    let line = parts.next()?.trim().parse().ok()?;
+    let column = match parts.next() {
+        Some(c) => c.trim().parse().ok()?,
+        None => 1,
+    };
+    Some((line, column))
+}
 
 /// 기본 글자 크기 (포인트).
 const FONT_SIZE: f64 = 13.0;
@@ -72,6 +91,8 @@ pub struct Ivars {
     tabs: CFRetained<CTParagraphStyle>,
     /// 구문 강조. 언어를 모르거나 파일이 너무 크면 없다.
     highlighter: RefCell<Option<Highlighter>>,
+    /// 파일 언어 (너무 커서 칠하지 않아도 주석 토글·부제목에 쓴다).
+    syntax: Cell<Option<&'static Syntax>>,
     line_height: f64,
     ascent: f64,
     char_width: f64,
@@ -197,6 +218,73 @@ define_class!(
             self.change(false, |e| e.add_cursor_vertically(1));
         }
 
+        /// 편집 > 줄로 이동 (⌘L)
+        #[unsafe(method(goToLine:))]
+        fn go_to_line(&self, _sender: Option<&AnyObject>) {
+            if self.vi_command_line() {
+                return;
+            }
+            self.commit_marked_text();
+            if let Some((line, column)) = self.ask_line() {
+                self.change(false, |e| e.go_to_line(line, column));
+            }
+        }
+
+        /// 편집 > 들여쓰기 (⌘])
+        #[unsafe(method(indentLines:))]
+        fn indent_lines(&self, _sender: Option<&AnyObject>) {
+            self.line_edit(|e| e.indent_lines());
+        }
+
+        /// 편집 > 내어쓰기 (⌘[)
+        #[unsafe(method(outdentLines:))]
+        fn outdent_lines(&self, _sender: Option<&AnyObject>) {
+            self.line_edit(|e| e.outdent_lines());
+        }
+
+        /// 편집 > 주석 넣기/빼기 (⌘/). 줄 주석이 있는 언어에서만.
+        #[unsafe(method(toggleComment:))]
+        fn toggle_comment(&self, _sender: Option<&AnyObject>) {
+            match self.syntax().and_then(Syntax::line_comment) {
+                Some(prefix) => self.line_edit(|e| e.toggle_comment(prefix)),
+                None => objc2_app_kit::NSBeep(),
+            }
+        }
+
+        /// 편집 > 줄 복제 (⇧⌘D)
+        #[unsafe(method(duplicateLines:))]
+        fn duplicate_lines(&self, _sender: Option<&AnyObject>) {
+            self.line_edit(|e| {
+                e.duplicate_lines();
+                true
+            });
+        }
+
+        /// 편집 > 줄을 위로 (⌥↑)
+        #[unsafe(method(moveLinesUp:))]
+        fn move_lines_up(&self, _sender: Option<&AnyObject>) {
+            self.line_edit(|e| e.move_lines(true));
+        }
+
+        /// 편집 > 줄을 아래로 (⌥↓)
+        #[unsafe(method(moveLinesDown:))]
+        fn move_lines_down(&self, _sender: Option<&AnyObject>) {
+            self.line_edit(|e| e.move_lines(false));
+        }
+
+        /// 파일 > 줄바꿈 > LF(tag 0) / CRLF(tag 1): 모든 줄 끝을 바꾼다.
+        #[unsafe(method(setLineEnding:))]
+        fn set_line_ending(&self, sender: Option<&NSMenuItem>) {
+            let newline = match sender.map(|item| item.tag()) {
+                Some(1) => "\r\n",
+                _ => "\n",
+            };
+            self.line_edit(|e| {
+                let same = e.newline() == newline;
+                e.convert_newlines(newline) > 0 || !same
+            });
+        }
+
         #[unsafe(method(selectAll:))]
         fn select_all(&self, _sender: Option<&AnyObject>) {
             if self.vi_command_line() {
@@ -269,6 +357,18 @@ define_class!(
                 Some(s) if s == sel!(undo:) => editor.can_undo(),
                 Some(s) if s == sel!(redo:) => editor.can_redo(),
                 Some(s) if s == sel!(copy:) || s == sel!(cut:) => editor.has_selection(),
+                Some(s) if s == sel!(toggleComment:) => {
+                    self.syntax().and_then(Syntax::line_comment).is_some()
+                }
+                Some(s) if s == sel!(setLineEnding:) => {
+                    let crlf = editor.newline() == "\r\n";
+                    item.setState(if crlf == (item.tag() == 1) {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                    true
+                }
                 _ => true,
             }
         }
@@ -465,12 +565,13 @@ impl EditorView {
         widths::install(attributes.clone(), char_width);
 
         let ivars = Ivars {
-            editor: RefCell::new(Editor::new(Buffer::new())),
+            editor: RefCell::new(new_editor(Buffer::new())),
             marked: RefCell::new(None),
             attributes,
             font,
             tabs,
             highlighter: RefCell::new(None),
+            syntax: Cell::new(None),
             line_height,
             ascent,
             char_width,
@@ -495,7 +596,7 @@ impl EditorView {
             .set((longest as f64 * iv.char_width + 2.0 * PAD_X).ceil());
         iv.marked.replace(None);
         iv.highlighter.replace(None);
-        iv.editor.replace(Editor::new(buffer));
+        iv.editor.replace(new_editor(buffer));
         if let Some(vi) = iv.vi.borrow_mut().as_mut() {
             *vi = Vi::new();
         }
@@ -510,6 +611,7 @@ impl EditorView {
     /// 구문 강조 언어를 정한다 (None이면 끈다). 아주 큰 파일은 칠하지 않는다:
     /// 끝으로 바로 가면 그 앞을 모두 훑어야 해서 잠깐 멈출 수 있기 때문이다.
     pub fn set_syntax(&self, syntax: Option<&'static Syntax>) {
+        self.ivars().syntax.set(syntax);
         let too_big = self.ivars().editor.borrow().buffer().len() > MAX_HIGHLIGHT_BYTES;
         let highlighter = syntax.filter(|_| !too_big).map(Highlighter::new);
         let same = match (&*self.ivars().highlighter.borrow(), &highlighter) {
@@ -523,13 +625,46 @@ impl EditorView {
         }
     }
 
-    /// 지금 칠하고 있는 언어.
+    /// 파일 언어 (아주 큰 파일이라 칠하지 않아도).
     pub fn syntax(&self) -> Option<&'static Syntax> {
-        self.ivars()
-            .highlighter
-            .borrow()
-            .as_ref()
-            .map(Highlighter::syntax)
+        self.ivars().syntax.get()
+    }
+
+    /// 자동 들여쓰기를 켜고 끈다.
+    pub fn set_auto_indent(&self, on: bool) {
+        self.ivars().editor.borrow_mut().set_auto_indent(on);
+    }
+
+    /// 줄로 이동 대화상자. 고른 (줄, 칸)을 돌려준다 (칸은 없으면 1).
+    fn ask_line(&self) -> Option<(usize, usize)> {
+        let mtm = self.mtm();
+        let (current, count) = {
+            let editor = self.ivars().editor.borrow();
+            let buffer = editor.buffer();
+            (
+                buffer.line_of_offset(editor.head()) + 1,
+                buffer.line_count(),
+            )
+        };
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(ns_string!("줄로 이동"));
+        alert.setInformativeText(&NSString::from_str(&format!(
+            "줄 번호 (1–{count}). “줄:칸”으로 칸도 정할 수 있습니다."
+        )));
+        alert.addButtonWithTitle(ns_string!("이동"));
+        alert.addButtonWithTitle(ns_string!("취소"));
+        let field =
+            NSTextField::textFieldWithString(&NSString::from_str(&current.to_string()), mtm);
+        field.setFrame(NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(220.0, 24.0),
+        ));
+        alert.setAccessoryView(Some(&field));
+        alert.window().setInitialFirstResponder(Some(&field));
+        if alert.runModal() != NSAlertFirstButtonReturn {
+            return None;
+        }
+        parse_line_column(&field.stringValue().to_string())
     }
 
     // ── 줄 번호 ────────────────────────────────────────────
@@ -728,22 +863,28 @@ impl EditorView {
     /// [`EditorView::change`]의 본체. `sync`면 바뀐 커서를 vi 모드에 알린다
     /// (마우스·메뉴로 바뀐 경우. vi가 직접 바꾼 경우는 아니다).
     fn apply_edit(&self, edited: bool, sync: bool, f: impl FnOnce(&mut Editor)) {
-        let changed_from = {
+        let (changed_from, newline_changed) = {
             let mut editor = self.ivars().editor.borrow_mut();
+            let newline = editor.newline();
             f(&mut editor);
             if sync && let Some(vi) = self.ivars().vi.borrow_mut().as_mut() {
                 vi.sync(&mut editor);
                 vi.after_change(&editor, edited);
             }
-            editor.take_changed_from().map(|offset| {
+            let changed_from = editor.take_changed_from().map(|offset| {
                 let buffer = editor.buffer();
                 buffer.line_of_offset(offset.min(buffer.len()))
-            })
+            });
+            (changed_from, newline != editor.newline())
         };
         if let Some(line) = changed_from
             && let Some(h) = self.ivars().highlighter.borrow_mut().as_mut()
         {
             h.invalidate_from(line);
+        }
+        // 줄바꿈 방식이 바뀌면 (변환, 그 실행 취소) 창 부제목을 고친다.
+        if newline_changed && let Some(window) = self.window() {
+            document::refresh_title(&window);
         }
         // 내용이 실제로 바뀐 때만 폭을 다시 잰다 (vi 이동 키는 편집이 아니다.
         // 아주 긴 줄에서 키마다 줄 전체 폭을 재면 느리다).
@@ -791,6 +932,19 @@ impl EditorView {
             if let Some(ctx) = self.inputContext() {
                 ctx.discardMarkedText();
             }
+        }
+    }
+
+    /// 메뉴의 줄 편집. 바뀐 것이 없으면 (맨 위 줄을 위로 등) 삑 소리.
+    fn line_edit(&self, f: impl FnOnce(&mut Editor) -> bool) {
+        if self.vi_command_line() {
+            return;
+        }
+        self.commit_marked_text();
+        let mut done = false;
+        self.change(true, |e| done = f(e));
+        if !done {
+            objc2_app_kit::NSBeep();
         }
     }
 
@@ -860,7 +1014,10 @@ impl EditorView {
             s if s == sel!(deleteWordBackward:) => Editor::delete_word_backward,
             s if s == sel!(deleteToBeginningOfLine:) => Editor::delete_to_line_start,
             s if s == sel!(insertNewline:) || s == sel!(insertLineBreak:) => Editor::insert_newline,
-            s if s == sel!(insertTab:) => |e| e.insert("\t"),
+            s if s == sel!(insertTab:) => Editor::insert_tab,
+            s if s == sel!(insertBacktab:) => |e| {
+                e.outdent_lines();
+            },
             s if s == sel!(cancelOperation:) => return self.change(false, Editor::cancel),
             _ => return, // 모르는 명령은 조용히 무시한다.
         };

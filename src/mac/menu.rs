@@ -50,8 +50,9 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
         sel!(reopenWithEncoding:),
     ));
     file_menu.addItem(&encoding_menu(mtm, "저장할 인코딩", sel!(setSaveEncoding:)));
+    file_menu.addItem(&line_ending_menu(mtm));
 
-    add_submenu(
+    let edit_menu = add_submenu(
         &bar,
         mtm,
         ns_string!("편집"),
@@ -69,9 +70,27 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
             Some(("이전 찾기", sel!(findPrevious:), "G")),
             Some(("선택한 내용으로 찾기", sel!(useSelectionForFind:), "e")),
             None,
+            Some(("줄로 이동…", sel!(goToLine:), "l")),
+            None,
+            Some(("들여쓰기", sel!(indentLines:), "]")),
+            Some(("내어쓰기", sel!(outdentLines:), "[")),
+            Some(("주석 넣기/빼기", sel!(toggleComment:), "/")),
+            Some(("줄 복제", sel!(duplicateLines:), "D")),
+            Some(("줄을 위로", sel!(moveLinesUp:), "\u{F700}")),
+            Some(("줄을 아래로", sel!(moveLinesDown:), "\u{F701}")),
+            None,
+            Some(("자동 들여쓰기", sel!(toggleAutoIndent:), "")),
             Some(("vi 모드", sel!(toggleViMode:), "")),
         ],
     );
+    // 줄 옮기기는 ⌥↑/⌥↓ (⌥⌘↑/↓는 커서 추가).
+    for index in 0..edit_menu.numberOfItems() {
+        if let Some(item) = edit_menu.itemAtIndex(index)
+            && matches!(item.action(), Some(a) if a == sel!(moveLinesUp:) || a == sel!(moveLinesDown:))
+        {
+            item.setKeyEquivalentModifierMask(NSEventModifierFlags::Option);
+        }
+    }
 
     // 다중 커서. ↑/↓는 AppKit 기능 키 글자(NSUpArrowFunctionKey 등)로 단다.
     let selection_menu = add_submenu(
@@ -158,6 +177,29 @@ fn encoding_menu(mtm: MainThreadMarker, title: &str, action: Sel) -> Retained<NS
     }
     let holder = NSMenuItem::new(mtm);
     holder.setTitle(&title);
+    holder.setSubmenu(Some(&menu));
+    holder
+}
+
+/// 줄바꿈 바꾸기 하위 메뉴. tag 0 = LF, 1 = CRLF.
+fn line_ending_menu(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
+    let title = ns_string!("줄바꿈");
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), title);
+    for (tag, label) in ["LF (macOS·Linux)", "CRLF (Windows)"].iter().enumerate() {
+        // SAFETY: 편집 뷰에 정의된 셀렉터.
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(label),
+                Some(sel!(setLineEnding:)),
+                ns_string!(""),
+            )
+        };
+        item.setTag(tag as isize);
+        menu.addItem(&item);
+    }
+    let holder = NSMenuItem::new(mtm);
+    holder.setTitle(title);
     holder.setSubmenu(Some(&menu));
     holder
 }
