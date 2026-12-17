@@ -126,10 +126,12 @@ impl Wrap {
         buf.for_each_line(0..buf.line_count(), |_, text| {
             rows.push(row_count(text, width));
         });
+        // 누적값을 한 번에 잡는다. 줄 수만큼 늘려 가며 큰 덩어리를 여러 번 다시
+        // 잡으면 macOS 할당자가 버린 덩어리를 쥐고 있어 다시 접을 때마다 메모리가 는다.
         let mut wrap = Wrap {
             width,
             rows,
-            prefix: Vec::new(),
+            prefix: Vec::with_capacity(buf.line_count() + 1),
         };
         wrap.rebuild_prefix(0);
         wrap
