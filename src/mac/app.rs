@@ -73,9 +73,9 @@ define_class!(
                 Document::new(mtm).show(None);
             }
             if recovered > 0 {
-                let message = format!("저장하지 않은 문서 {recovered}개를 되살렸습니다.");
-                let detail = "barim이 지난번에 제대로 끝나지 않았습니다. 되살린 문서는 저장하거나 닫을 때까지 남아 있습니다.";
-                alert(mtm, &message, detail, &["확인"]);
+                let message = barim::trf!("저장하지 않은 문서 {recovered}개를 되살렸습니다.", "Recovered {recovered} unsaved document(s).");
+                let detail = barim::tr!("barim이 지난번에 제대로 끝나지 않았습니다. 되살린 문서는 저장하거나 닫을 때까지 남아 있습니다.", "barim didn’t quit normally last time. Recovered documents are kept until you save or close them.");
+                alert(mtm, &message, detail, &[barim::tr!("확인", "OK")]);
             }
             // 고친 문서의 복구 파일을 몇 초마다 새로 쓴다.
             // SAFETY: 이 객체에 정의된 셀렉터. 타이머가 이 객체를 붙잡는다 (앱과 수명이 같다).
@@ -488,8 +488,12 @@ pub fn open_path(mtm: MainThreadMarker, path: &Path) {
         Ok(loaded) => loaded,
         Err(err) => {
             recent_menu::remove(&absolute);
-            let message = format!("“{}”을(를) 열 수 없습니다.", path.display());
-            alert(mtm, &message, &err.to_string(), &["확인"]);
+            let message = barim::trf!(
+                "“{}”을(를) 열 수 없습니다.",
+                "Couldn’t open “{}”.",
+                path.display()
+            );
+            alert(mtm, &message, &err.to_string(), &[barim::tr!("확인", "OK")]);
             return;
         }
     };
@@ -522,6 +526,11 @@ pub fn run() {
     let app = NSApplication::sharedApplication(mtm);
     // .app 번들 없이 실행해도 Dock 아이콘과 메뉴바가 나오도록 한다.
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    // 메뉴를 만들기 전에 언어를 정한다 (한국어가 영어보다 앞에 있으면 한국어).
+    let languages = prefs::languages();
+    barim::l10n::set_english(barim::l10n::prefers_english(
+        languages.iter().map(String::as_str),
+    ));
     menu::install(&app, mtm);
 
     let delegate = AppDelegate::new(mtm);

@@ -56,10 +56,10 @@ define_class!(
             };
             let (replaced, found) = editor.replace_next(&searcher, &replacement);
             let message = match (replaced, found) {
-                (true, true) => "바꿨습니다",
-                (true, false) => "바꿨습니다 (더 없음)",
+                (true, true) => barim::tr!("바꿨습니다", "Replaced"),
+                (true, false) => barim::tr!("바꿨습니다 (더 없음)", "Replaced (no more)"),
                 (false, true) => "",
-                (false, false) => "찾을 수 없습니다",
+                (false, false) => barim::tr!("찾을 수 없습니다", "Not found"),
             };
             self.set_status(message);
         }
@@ -75,9 +75,9 @@ define_class!(
             };
             let count = editor.replace_all(&searcher, &replacement);
             if count == 0 {
-                self.set_status("찾을 수 없습니다");
+                self.set_status(barim::tr!("찾을 수 없습니다", "Not found"));
             } else {
-                self.set_status(&format!("{count}개를 바꿨습니다"));
+                self.set_status(&barim::trf!("{count}개를 바꿨습니다", "Replaced {count}"));
             }
         }
     }
@@ -106,7 +106,10 @@ impl FindPanel {
         );
         // SAFETY: 패널 수명은 Retained가 관리한다.
         unsafe { panel.setReleasedWhenClosed(false) };
-        panel.setTitle(ns_string!("찾기 / 바꾸기"));
+        panel.setTitle(&NSString::from_str(barim::tr!(
+            "찾기 / 바꾸기",
+            "Find / Replace"
+        )));
         panel.setFloatingPanel(true);
         panel.setHidesOnDeactivate(true);
 
@@ -116,24 +119,39 @@ impl FindPanel {
 
         let find_field = NSTextField::textFieldWithString(ns_string!(""), mtm);
         find_field.setFrame(frame(field_x, row(0.0), field_w, ROW_H));
-        find_field.setPlaceholderString(Some(ns_string!("찾을 내용")));
+        find_field.setPlaceholderString(Some(&NSString::from_str(barim::tr!("찾을 내용", "Find"))));
         let replace_field = NSTextField::textFieldWithString(ns_string!(""), mtm);
         replace_field.setFrame(frame(field_x, row(1.0), field_w, ROW_H));
-        replace_field.setPlaceholderString(Some(ns_string!("바꿀 내용")));
+        replace_field.setPlaceholderString(Some(&NSString::from_str(barim::tr!(
+            "바꿀 내용",
+            "Replace with"
+        ))));
 
-        let find_label = NSTextField::labelWithString(ns_string!("찾기"), mtm);
+        let find_label =
+            NSTextField::labelWithString(&NSString::from_str(barim::tr!("찾기", "Find")), mtm);
         find_label.setFrame(frame(MARGIN, row(0.0) + 3.0, LABEL_W, ROW_H - 6.0));
-        let replace_label = NSTextField::labelWithString(ns_string!("바꾸기"), mtm);
+        let replace_label =
+            NSTextField::labelWithString(&NSString::from_str(barim::tr!("바꾸기", "Replace")), mtm);
         replace_label.setFrame(frame(MARGIN, row(1.0) + 3.0, LABEL_W, ROW_H - 6.0));
 
         // SAFETY: 대상은 아래에서 정하고, 셀렉터는 이 클래스에 있다.
         let case_box = unsafe {
-            NSButton::checkboxWithTitle_target_action(ns_string!("대소문자 구분"), None, None, mtm)
+            NSButton::checkboxWithTitle_target_action(
+                &NSString::from_str(barim::tr!("대소문자 구분", "Match Case")),
+                None,
+                None,
+                mtm,
+            )
         };
         case_box.setFrame(frame(field_x, row(2.0), field_w / 2.0, ROW_H));
         // SAFETY: 위와 같다.
         let regex_box = unsafe {
-            NSButton::checkboxWithTitle_target_action(ns_string!("정규식"), None, None, mtm)
+            NSButton::checkboxWithTitle_target_action(
+                &NSString::from_str(barim::tr!("정규식", "Regular Expression")),
+                None,
+                None,
+                mtm,
+            )
         };
         regex_box.setFrame(frame(
             field_x + field_w / 2.0,
@@ -141,9 +159,10 @@ impl FindPanel {
             field_w / 2.0,
             ROW_H,
         ));
-        regex_box.setToolTip(Some(ns_string!(
-            "예: \\d+  ^\\s*$  (\\w+)=(\\w+)\n바꾸기에서 $1 $2, 줄바꿈 \\n, 탭 \\t"
-        )));
+        regex_box.setToolTip(Some(&NSString::from_str(barim::tr!(
+            "예: \\d+  ^\\s*$  (\\w+)=(\\w+)\n바꾸기에서 $1 $2, 줄바꿈 \\n, 탭 \\t",
+            "e.g. \\d+  ^\\s*$  (\\w+)=(\\w+)\nIn Replace: $1 $2, newline \\n, tab \\t"
+        ))));
         let status = NSTextField::labelWithString(ns_string!(""), mtm);
         // 상태 줄은 맨 아래 한 줄 전체 (정규식 오류 글이 길어도 잘리지 않게).
         status.setFrame(frame(
@@ -180,10 +199,22 @@ impl FindPanel {
 
         // 버튼 (오른쪽 세로 줄). 첫 버튼은 Enter 기본 버튼.
         let buttons: [(&NSString, Sel); 4] = [
-            (ns_string!("다음 찾기"), sel!(findNextClicked:)),
-            (ns_string!("이전 찾기"), sel!(findPreviousClicked:)),
-            (ns_string!("바꾸기"), sel!(replaceClicked:)),
-            (ns_string!("모두 바꾸기"), sel!(replaceAllClicked:)),
+            (
+                &NSString::from_str(barim::tr!("다음 찾기", "Find Next")),
+                sel!(findNextClicked:),
+            ),
+            (
+                &NSString::from_str(barim::tr!("이전 찾기", "Find Previous")),
+                sel!(findPreviousClicked:),
+            ),
+            (
+                &NSString::from_str(barim::tr!("바꾸기", "Replace")),
+                sel!(replaceClicked:),
+            ),
+            (
+                &NSString::from_str(barim::tr!("모두 바꾸기", "Replace All")),
+                sel!(replaceAllClicked:),
+            ),
         ];
         let button_x = WIDTH - MARGIN - BUTTON_W;
         for (i, (title, action)) in buttons.into_iter().enumerate() {
@@ -223,7 +254,11 @@ impl FindPanel {
             return;
         };
         let found = editor.find(&searcher, backwards);
-        self.set_status(if found { "" } else { "찾을 수 없습니다" });
+        self.set_status(if found {
+            ""
+        } else {
+            barim::tr!("찾을 수 없습니다", "Not found")
+        });
     }
 
     /// 선택한 글자를 찾을 말로 쓴다 (⌘E).

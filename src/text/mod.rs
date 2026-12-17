@@ -1,5 +1,6 @@
 //! 텍스트 저장과 편집.
 
+pub mod access;
 mod buffer;
 mod editor;
 pub mod encoding;

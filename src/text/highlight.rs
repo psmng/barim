@@ -69,6 +69,14 @@ const MAX_LINE: usize = 64 * 1024;
 const STRIDE: usize = 64;
 
 impl Syntax {
+    /// 화면에 보일 이름 (지금 언어로).
+    pub fn label(&self) -> &'static str {
+        match self.name {
+            "셸" => crate::tr!("셸", "Shell"),
+            name => name,
+        }
+    }
+
     /// 줄 주석 표시 (주석 토글용). 없으면 None.
     pub fn line_comment(&self) -> Option<&'static str> {
         self.line_comments.first().copied()

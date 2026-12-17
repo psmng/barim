@@ -3,7 +3,14 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
-	<string>ko</string>
+	<string>en</string>
+	<!-- 앱이 고르는 언어(prefs::languages, l10n::prefers_english)와 AppKit이 그리는
+	     열기·저장 창, 자동으로 붙는 메뉴 항목의 언어를 맞춘다. -->
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>ko</string>
+	</array>
 	<key>CFBundleDisplayName</key>
 	<string>barim</string>
 	<key>CFBundleExecutable</key>

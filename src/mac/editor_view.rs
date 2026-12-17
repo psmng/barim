@@ -38,6 +38,9 @@ use objc2_core_text::{
     kCTParagraphStyleAttributeName,
 };
 
+#[path = "access.rs"]
+mod access;
+
 use super::fonts::{self, Metrics};
 use super::status_bar::StatusBar;
 use super::{document, drop, prefs, vi_mode};
@@ -112,6 +115,8 @@ pub struct Ivars {
     vi: RefCell<Option<Vi>>,
     /// 창 아래 상태 표시줄.
     status: RefCell<Option<StatusBar>>,
+    /// 화면 읽기 프로그램에 보여 줄 글. 물어본 적이 없으면 없다.
+    access: RefCell<Option<access::Access>>,
 }
 
 impl Ivars {
@@ -180,6 +185,93 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, dirty: NSRect) {
             self.draw(dirty);
+        }
+
+        // ── 접근성 (VoiceOver): 글 영역으로 보인다. 본체는 access.rs ──
+
+        #[unsafe(method(isAccessibilityElement))]
+        fn ax_is_element(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method_id(accessibilityRole))]
+        fn ax_role_method(&self) -> Retained<NSString> {
+            self.ax_role()
+        }
+
+        #[unsafe(method_id(accessibilityLabel))]
+        fn ax_label(&self) -> Retained<NSString> {
+            NSString::from_str(barim::tr!("편집기", "Editor"))
+        }
+
+        #[unsafe(method_id(accessibilityValue))]
+        fn ax_value_method(&self) -> Retained<NSString> {
+            self.ax_value()
+        }
+
+        #[unsafe(method(accessibilityNumberOfCharacters))]
+        fn ax_length_method(&self) -> isize {
+            self.ax_length()
+        }
+
+        #[unsafe(method_id(accessibilitySelectedText))]
+        fn ax_selected_text_method(&self) -> Retained<NSString> {
+            self.ax_selected_text()
+        }
+
+        #[unsafe(method(accessibilitySelectedTextRange))]
+        fn ax_selected_range_method(&self) -> NSRange {
+            self.ax_selected_range()
+        }
+
+        #[unsafe(method(setAccessibilitySelectedTextRange:))]
+        fn ax_set_selected_range_method(&self, range: NSRange) {
+            self.ax_set_selected_range(range);
+        }
+
+        #[unsafe(method(accessibilityVisibleCharacterRange))]
+        fn ax_visible_range_method(&self) -> NSRange {
+            self.ax_visible_range()
+        }
+
+        #[unsafe(method(accessibilityInsertionPointLineNumber))]
+        fn ax_insertion_line_method(&self) -> isize {
+            self.ax_insertion_line()
+        }
+
+        #[unsafe(method(accessibilityLineForIndex:))]
+        fn ax_line_for_index_method(&self, index: isize) -> isize {
+            self.ax_line_for_index(index)
+        }
+
+        #[unsafe(method(accessibilityRangeForLine:))]
+        fn ax_range_for_line_method(&self, line: isize) -> NSRange {
+            self.ax_range_for_line(line)
+        }
+
+        #[unsafe(method(accessibilityRangeForIndex:))]
+        fn ax_range_for_index_method(&self, index: isize) -> NSRange {
+            self.ax_range_for_index(index)
+        }
+
+        #[unsafe(method_id(accessibilityStringForRange:))]
+        fn ax_string_method(&self, range: NSRange) -> Retained<NSString> {
+            self.ax_string(range)
+        }
+
+        #[unsafe(method_id(accessibilityAttributedStringForRange:))]
+        fn ax_attributed_string_method(&self, range: NSRange) -> Retained<NSAttributedString> {
+            self.ax_attributed_string(range)
+        }
+
+        #[unsafe(method(accessibilityFrameForRange:))]
+        fn ax_frame_for_range_method(&self, range: NSRange) -> NSRect {
+            self.ax_frame_for_range(range)
+        }
+
+        #[unsafe(method(accessibilityRangeForPosition:))]
+        fn ax_range_for_position_method(&self, point: NSPoint) -> NSRange {
+            self.ax_range_for_position(point)
         }
 
         /// 그리다가 넓은 줄을 만나 미룬 크기 맞추기.
@@ -677,6 +769,7 @@ impl EditorView {
             ignore_drag: Cell::new(false),
             vi: RefCell::new(None),
             status: RefCell::new(None),
+            access: RefCell::new(None),
         };
         let this = Self::alloc(mtm).set_ivars(ivars);
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(100.0, 100.0));
@@ -909,14 +1002,15 @@ impl EditorView {
             )
         };
         let alert = NSAlert::new(mtm);
-        alert.setMessageText(ns_string!("줄로 이동"));
-        alert.setInformativeText(&NSString::from_str(&format!(
-            "줄 번호 (1–{count}). “줄:칸”으로 칸도 정할 수 있습니다."
+        alert.setMessageText(&NSString::from_str(barim::tr!("줄로 이동", "Go to Line")));
+        alert.setInformativeText(&NSString::from_str(&barim::trf!(
+            "줄 번호 (1–{count}). “줄:칸”으로 칸도 정할 수 있습니다.",
+            "Line number (1–{count}). Use “line:column” for a column."
         )));
-        alert.addButtonWithTitle(ns_string!("이동"));
+        alert.addButtonWithTitle(&NSString::from_str(barim::tr!("이동", "Go")));
         // 영어 "Cancel"이 아니면 AppKit이 Esc를 붙여 주지 않는다.
         alert
-            .addButtonWithTitle(ns_string!("취소"))
+            .addButtonWithTitle(&NSString::from_str(barim::tr!("취소", "Cancel")))
             .setKeyEquivalent(ns_string!("\u{1b}"));
         let field =
             NSTextField::textFieldWithString(&NSString::from_str(&current.to_string()), mtm);
@@ -1212,6 +1306,7 @@ impl EditorView {
     /// 다시 그리고, 필요하면 커서가 보이게 스크롤한다.
     fn refresh(&self, reveal_caret: bool) {
         self.update_status();
+        self.notify_access();
         self.setNeedsDisplay(true);
         if let Some(ruler) = self.ruler() {
             ruler.setNeedsDisplay(true);
@@ -1476,6 +1571,28 @@ impl EditorView {
         NSRect::new(NSPoint::new(x, y), NSSize::new(CARET_WIDTH, lh))
     }
 
+    /// 문서 오프셋 자리의 폭 0 사각형 (뷰 좌표). 조합 중인 글자는 넣지 않는다.
+    fn offset_rect(&self, offset: usize) -> NSRect {
+        let iv = self.ivars();
+        let (line, byte) = {
+            let editor = iv.editor.borrow();
+            let buffer = editor.buffer();
+            let offset = offset.min(buffer.len());
+            let line = buffer.line_of_offset(offset);
+            (line, offset - buffer.line_start(line))
+        };
+        let text = iv.editor.borrow().buffer().line(line);
+        let byte = byte.min(text.len());
+        let rows = self.line_rows(line, &text);
+        let sub = row_of_byte(&rows, byte);
+        let r = rows[sub].clone();
+        let (display, ct_line) = self.layout_row(&text[r.clone()], None);
+        let x = PAD_X + x_at(&ct_line, display.utf16_at(byte - r.start));
+        let lh = iv.m().line_height;
+        let y = PAD_Y + (self.first_row_of(line) + sub) as f64 * lh;
+        NSRect::new(NSPoint::new(x, y), NSSize::new(0.0, lh))
+    }
+
     /// 커서 줄 안에서의 선택 범위 (UTF-16 시작, 길이). 입력기 보고용.
     fn line_local_selection(&self) -> (usize, usize) {
         let editor = self.ivars().editor.borrow();
@@ -1540,7 +1657,11 @@ impl EditorView {
 
     /// 마우스 위치의 문서 오프셋.
     fn offset_at_event(&self, event: &NSEvent) -> usize {
-        let point = self.convertPoint_fromView(event.locationInWindow(), None);
+        self.offset_at_point(self.convertPoint_fromView(event.locationInWindow(), None))
+    }
+
+    /// 뷰 좌표 자리의 문서 오프셋.
+    fn offset_at_point(&self, point: NSPoint) -> usize {
         let iv = self.ivars();
         let row = ((point.y - PAD_Y) / iv.m().line_height).floor().max(0.0) as usize;
         let (line, sub) = self.row_line(row.min(self.row_total().saturating_sub(1)));
@@ -2273,7 +2394,7 @@ impl EditorView {
                 if let Some(doc) = doc()
                     && doc.save(false)
                 {
-                    self.with_vi(|vi| vi.notify("저장했습니다", false));
+                    self.with_vi(|vi| vi.notify(barim::tr!("저장했습니다", "Saved"), false));
                 }
             }
             Effect::SaveClose => {
@@ -2353,18 +2474,18 @@ impl EditorView {
         // 아주 긴 줄에서는 칸을 세지 않는다 (키마다 수 MB를 훑지 않도록).
         let right = if head - start <= 64 << 10 {
             let col = barim::text::layout::clusters(&buffer.slice(start..head)).count();
-            format!("줄 {}, 칸 {}", line + 1, col + 1)
+            barim::trf!("줄 {}, 칸 {}", "Ln {}, Col {}", line + 1, col + 1)
         } else {
-            format!("줄 {}", line + 1)
+            barim::trf!("줄 {}", "Ln {}", line + 1)
         };
         let indent = match editor.indent_unit() {
-            u if u.starts_with('\t') => "탭".to_string(),
-            u => format!("공백 {}", u.len()),
+            u if u.starts_with('\t') => barim::tr!("탭", "Tabs").to_string(),
+            u => barim::trf!("공백 {}", "Spaces: {}", u.len()),
         };
         let right = format!("{indent}   {right}");
         let sels = editor.selections().len();
         let right = if sels > 1 {
-            format!("커서 {sels}개   {right}")
+            barim::trf!("커서 {sels}개   {right}", "{sels} cursors   {right}")
         } else {
             right
         };

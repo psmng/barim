@@ -140,7 +140,7 @@ pub struct Shared {
 /// 상태 표시줄에 보일 것.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
-    /// "-- 입력 --" 등. 노멀 모드는 빈 문자열.
+    /// `-- 입력 --` 등. 노멀 모드는 빈 문자열.
     pub mode: &'static str,
     /// 입력 중인 명령 키 (예: `2d`).
     pub keys: String,
@@ -248,10 +248,12 @@ impl Vi {
     pub fn status(&self) -> Status {
         let mode = match self.mode {
             Mode::Normal | Mode::CommandLine => "",
-            Mode::Insert => "-- 입력 --",
-            Mode::Visual(VisualKind::Char) => "-- 비주얼 --",
-            Mode::Visual(VisualKind::Line) => "-- 비주얼 줄 --",
-            Mode::Visual(VisualKind::Block) => "-- 비주얼 블록 --",
+            Mode::Insert => crate::tr!("-- 입력 --", "-- INSERT --"),
+            Mode::Visual(VisualKind::Char) => crate::tr!("-- 비주얼 --", "-- VISUAL --"),
+            Mode::Visual(VisualKind::Line) => crate::tr!("-- 비주얼 줄 --", "-- VISUAL LINE --"),
+            Mode::Visual(VisualKind::Block) => {
+                crate::tr!("-- 비주얼 블록 --", "-- VISUAL BLOCK --")
+            }
         };
         let keys = self.keys.iter().map(|k| key_name(*k)).collect();
         let command = (self.mode == Mode::CommandLine)
@@ -668,7 +670,10 @@ impl Vi {
             return self.substitute_command(sh, ed, range, rest);
         }
         if range.is_some() {
-            self.notify(format!("범위를 쓸 수 없는 명령: {cmd}"), true);
+            self.notify(
+                crate::trf!("범위를 쓸 수 없는 명령: {cmd}", "No range allowed: {cmd}"),
+                true,
+            );
             return Effect::Beep;
         }
         match name {
@@ -693,7 +698,10 @@ impl Vi {
                 Effect::None
             }
             _ => {
-                self.notify(format!("지원하지 않는 명령: {cmd}"), true);
+                self.notify(
+                    crate::trf!("지원하지 않는 명령: {cmd}", "Not an editor command: {cmd}"),
+                    true,
+                );
                 Effect::Beep
             }
         }
@@ -752,22 +760,28 @@ impl Vi {
             }
             Some(b'\'') => {
                 let Some(c) = text[1..].chars().next() else {
-                    return Err("표시 이름이 없습니다".into());
+                    return Err(crate::tr!("표시 이름이 없습니다", "Missing mark name").into());
                 };
                 i = 1 + c.len_utf8();
                 let at = match c {
                     '<' | '>' => {
                         let Some((_, a, h)) = self.last_visual else {
-                            return Err("고른 적이 없습니다 ('<, '>)".into());
+                            return Err(crate::tr!(
+                                "고른 적이 없습니다 ('<, '>)",
+                                "No previous selection ('<, '>)"
+                            )
+                            .into());
                         };
                         if c == '<' { a.min(h) } else { a.max(h) }
                     }
                     '\'' | '`' => self.jump.unwrap_or(ed.head()),
                     c if c.is_ascii_alphabetic() => match self.marks.get(&c.to_ascii_lowercase()) {
                         Some(&at) => at,
-                        None => return Err(format!("표시가 없습니다: '{c}")),
+                        None => {
+                            return Err(crate::trf!("표시가 없습니다: '{c}", "Mark not set: '{c}"));
+                        }
                     },
-                    c => return Err(format!("알 수 없는 표시: '{c}")),
+                    c => return Err(crate::trf!("알 수 없는 표시: '{c}", "Unknown mark: '{c}")),
                 };
                 Some(line_of(buf, at.min(buf.len())) as isize)
             }
@@ -796,7 +810,10 @@ impl Vi {
         }) else {
             // `:s`, `:&`, `:s g` 등: 마지막 :s를 다시
             let Some((pat, rep)) = sh.substitute.clone() else {
-                self.notify("앞서 바꾼 것이 없습니다", true);
+                self.notify(
+                    crate::tr!("앞서 바꾼 것이 없습니다", "No previous substitute"),
+                    true,
+                );
                 return Effect::Beep;
             };
             let flags = rest.trim_start_matches('&').trim().to_string();
@@ -821,7 +838,10 @@ impl Vi {
             match &sh.search {
                 Some(s) => s.pattern.clone(),
                 None => {
-                    self.notify("찾을 말이 없습니다", true);
+                    self.notify(
+                        crate::tr!("찾을 말이 없습니다", "No previous search pattern"),
+                        true,
+                    );
                     return Effect::Beep;
                 }
             }
@@ -844,7 +864,10 @@ impl Vi {
         flags: &str,
     ) -> Effect {
         if let Some(bad) = flags.chars().find(|c| !"gciIne&".contains(*c)) {
-            self.notify(format!("알 수 없는 플래그: {bad}"), true);
+            self.notify(
+                crate::trf!("알 수 없는 플래그: {bad}", "Unknown flag: {bad}"),
+                true,
+            );
             return Effect::Beep;
         }
         let mut options = sh.options.clone();
@@ -901,7 +924,10 @@ impl Vi {
             if flags.contains('e') {
                 return Effect::None;
             }
-            self.notify(format!("찾을 수 없음: {pat}"), true);
+            self.notify(
+                crate::trf!("찾을 수 없음: {pat}", "Pattern not found: {pat}"),
+                true,
+            );
             return Effect::Beep;
         }
         let count = plan.len();
@@ -910,7 +936,14 @@ impl Vi {
             .collect();
         lines.dedup();
         if flags.contains('n') {
-            self.notify(format!("{count}곳 일치 ({}줄)", lines.len()), false);
+            self.notify(
+                crate::trf!(
+                    "{count}곳 일치 ({}줄)",
+                    "{count} matches on {} lines",
+                    lines.len()
+                ),
+                false,
+            );
             return Effect::None;
         }
         // 바꾼 뒤 마지막으로 바꾼 줄의 첫 글자로 (vim과 같음).
@@ -926,7 +959,14 @@ impl Vi {
         let line = line_of(buf, last_start.min(buf.len()));
         ed.set_cursor(first_non_blank(buf, line), false);
         if count > 1 {
-            self.notify(format!("{count}곳을 바꿨습니다 ({}줄)", lines.len()), false);
+            self.notify(
+                crate::trf!(
+                    "{count}곳을 바꿨습니다 ({}줄)",
+                    "{count} substitutions on {} lines",
+                    lines.len()
+                ),
+                false,
+            );
         }
         Effect::None
     }
@@ -998,7 +1038,10 @@ impl Vi {
                 },
             };
             if !ok {
-                self.notify(format!("알 수 없는 설정: {item}"), true);
+                self.notify(
+                    crate::trf!("알 수 없는 설정: {item}", "Unknown option: {item}"),
+                    true,
+                );
                 return;
             }
         }
@@ -1180,7 +1223,10 @@ impl Vi {
             }
             Action::RepeatSubstitute => {
                 let Some((pat, rep)) = sh.substitute.clone() else {
-                    self.notify("앞서 바꾼 것이 없습니다", true);
+                    self.notify(
+                        crate::tr!("앞서 바꾼 것이 없습니다", "No previous substitute"),
+                        true,
+                    );
                     return Effect::Beep;
                 };
                 let line = line_of(ed.buffer(), cur);
@@ -1269,7 +1315,10 @@ impl Vi {
     fn undo(&mut self, ed: &mut Editor, n: usize) {
         for _ in 0..n {
             if !ed.can_undo() {
-                self.notify("더 되돌릴 것이 없습니다", false);
+                self.notify(
+                    crate::tr!("더 되돌릴 것이 없습니다", "Already at oldest change"),
+                    false,
+                );
                 break;
             }
             ed.undo();
@@ -1281,7 +1330,10 @@ impl Vi {
     fn redo(&mut self, ed: &mut Editor, n: usize) {
         for _ in 0..n {
             if !ed.can_redo() {
-                self.notify("다시 할 것이 없습니다", false);
+                self.notify(
+                    crate::tr!("다시 할 것이 없습니다", "Already at newest change"),
+                    false,
+                );
                 break;
             }
             ed.redo();
@@ -1536,7 +1588,10 @@ impl Vi {
     ) -> Option<usize> {
         let buf = ed.buffer();
         let Some(s) = sh.search.as_ref() else {
-            self.notify("찾을 말이 없습니다", true);
+            self.notify(
+                crate::tr!("찾을 말이 없습니다", "No previous search pattern"),
+                true,
+            );
             return None;
         };
         let forward = s.forward != reverse;
@@ -1561,7 +1616,10 @@ impl Vi {
                 searcher.searcher.find_prev_start_by(buf, at, accept)
             };
             let Some(m) = m else {
-                self.notify(format!("찾을 수 없음: {}", s.pattern), true);
+                self.notify(
+                    crate::trf!("찾을 수 없음: {}", "Pattern not found: {}", s.pattern),
+                    true,
+                );
                 return None;
             };
             if (forward && m.start <= at) || (!forward && m.start >= at) {
@@ -1571,9 +1629,15 @@ impl Vi {
         }
         if wrapped {
             let text = if forward {
-                "끝까지 찾아서 처음부터 계속합니다"
+                crate::tr!(
+                    "끝까지 찾아서 처음부터 계속합니다",
+                    "Search hit BOTTOM, continuing at TOP"
+                )
             } else {
-                "처음까지 찾아서 끝부터 계속합니다"
+                crate::tr!(
+                    "처음까지 찾아서 끝부터 계속합니다",
+                    "Search hit TOP, continuing at BOTTOM"
+                )
             };
             self.notify(text, false);
         }
@@ -2008,7 +2072,10 @@ impl Vi {
         cur: usize,
     ) -> Effect {
         let Some(reg) = self.read_register(sh, host, cmd.register) else {
-            self.notify("레지스터가 비어 있습니다", true);
+            self.notify(
+                crate::tr!("레지스터가 비어 있습니다", "Nothing in register"),
+                true,
+            );
             return Effect::Beep;
         };
         let n = cmd.count();
@@ -2711,7 +2778,10 @@ fn vim_searcher(vim_pattern: &str, o: &Options, literal: bool) -> Result<VimSear
                     Err(e)
                 }
             })
-            .map_err(|e| e.replace("정규식", "패턴"))?,
+            .map_err(|e| {
+                e.replace("정규식", "패턴")
+                    .replace("regular expression", "pattern")
+            })?,
     };
     Ok(VimSearch {
         searcher,

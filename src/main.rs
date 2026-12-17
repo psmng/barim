@@ -25,6 +25,6 @@ fn main() {
     if print_version() {
         return;
     }
-    eprintln!("barim은 macOS 전용입니다.");
+    eprintln!("barim은 macOS 전용입니다. / barim runs only on macOS.");
     std::process::exit(1);
 }

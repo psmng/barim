@@ -17,9 +17,15 @@ thread_local! {
 
 /// 파일 메뉴에 넣을 "최근 사용한 파일" 항목을 만든다.
 pub fn install(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
-    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("최근 사용한 파일"));
+    let menu = NSMenu::initWithTitle(
+        NSMenu::alloc(mtm),
+        &NSString::from_str(barim::tr!("최근 사용한 파일", "Open Recent")),
+    );
     let item = NSMenuItem::new(mtm);
-    item.setTitle(ns_string!("최근 사용한 파일"));
+    item.setTitle(&NSString::from_str(barim::tr!(
+        "최근 사용한 파일",
+        "Open Recent"
+    )));
     item.setSubmenu(Some(&menu));
     MENU.with(|m| {
         let _ = m.set(menu);
@@ -93,7 +99,11 @@ fn rebuild(mtm: MainThreadMarker) {
     if !paths.is_empty() {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
     }
-    menu.addItem(&menu_item(mtm, "메뉴 지우기", Some(sel!(clearRecent:))));
+    menu.addItem(&menu_item(
+        mtm,
+        barim::tr!("메뉴 지우기", "Clear Menu"),
+        Some(sel!(clearRecent:)),
+    ));
 }
 
 fn menu_item(

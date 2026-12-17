@@ -64,7 +64,7 @@ impl Searcher {
     /// 정규식으로 찾는다. `^` `$`는 줄마다 (\r\n도). 잘못된 식이면 오류 글.
     pub fn regex(pattern: &str, case_sensitive: bool) -> Result<Self, String> {
         if pattern.is_empty() {
-            return Err("찾을 내용이 비어 있습니다".into());
+            return Err(crate::tr!("찾을 내용이 비어 있습니다", "Nothing to find").into());
         }
         let regex = regex_lite::RegexBuilder::new(pattern)
             .case_insensitive(!case_sensitive)
@@ -75,7 +75,10 @@ impl Searcher {
                 // 첫 줄만 (regex-lite 오류는 여러 줄로 위치를 그린다).
                 let text = e.to_string();
                 let last = text.lines().last().unwrap_or("").trim().to_string();
-                format!("잘못된 정규식: {last}")
+                crate::trf!(
+                    "잘못된 정규식: {last}",
+                    "Invalid regular expression: {last}"
+                )
             })?;
         Ok(Self {
             needle: Vec::new(),

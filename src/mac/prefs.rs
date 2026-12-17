@@ -18,6 +18,17 @@ fn key(k: &str) -> objc2::rc::Retained<NSString> {
     NSString::from_str(k)
 }
 
+/// 선호 언어 목록 (앞이 먼저). 시스템 설정의 언어, 이 앱만 따로 정한 언어,
+/// 실행 인자 `-AppleLanguages '(en)'`이 모두 여기로 온다.
+pub fn languages() -> Vec<String> {
+    let Some(list) = defaults().stringArrayForKey(&key("AppleLanguages")) else {
+        return Vec::new();
+    };
+    (0..list.count())
+        .map(|i| list.objectAtIndex(i).to_string())
+        .collect()
+}
+
 /// 정해 둔 정수 (없으면 None).
 fn integer(k: &str) -> Option<isize> {
     let d = defaults();

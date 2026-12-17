@@ -78,8 +78,12 @@ pub fn write_recovery<'a>(
 /// 복구 파일을 읽는다.
 pub fn read_recovery(file: &Path) -> io::Result<Recovery> {
     let bytes = fs::read(file)?;
-    parse_recovery(bytes)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "복구 파일 형식이 아닙니다"))
+    parse_recovery(bytes).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            crate::tr!("복구 파일 형식이 아닙니다", "Not a recovery file"),
+        )
+    })
 }
 
 fn parse_recovery(mut bytes: Vec<u8>) -> Option<Recovery> {

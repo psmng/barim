@@ -42,7 +42,11 @@ pub struct Unrepresentable(pub Encoding);
 
 impl std::fmt::Display for Unrepresentable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}에 없는 글자가 있습니다.", self.0.name())
+        let name = self.0.name();
+        f.write_str(&crate::trf!(
+            "{name}에 없는 글자가 있습니다.",
+            "Some characters can’t be written in {name}."
+        ))
     }
 }
 
@@ -79,10 +83,10 @@ impl Encoding {
             Encoding::Utf8Bom => "UTF-8 (BOM)",
             Encoding::Utf16Le => "UTF-16 LE",
             Encoding::Utf16Be => "UTF-16 BE",
-            Encoding::Cp949 => "한국어 (EUC-KR/CP949)",
-            Encoding::ShiftJis => "일본어 (Shift_JIS)",
-            Encoding::EucJp => "일본어 (EUC-JP)",
-            Encoding::Latin1 => "서유럽 (ISO 8859-1)",
+            Encoding::Cp949 => crate::tr!("한국어 (EUC-KR/CP949)", "Korean (EUC-KR/CP949)"),
+            Encoding::ShiftJis => crate::tr!("일본어 (Shift_JIS)", "Japanese (Shift_JIS)"),
+            Encoding::EucJp => crate::tr!("일본어 (EUC-JP)", "Japanese (EUC-JP)"),
+            Encoding::Latin1 => crate::tr!("서유럽 (ISO 8859-1)", "Western (ISO 8859-1)"),
         }
     }
 
