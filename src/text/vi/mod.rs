@@ -100,6 +100,8 @@ pub struct Options {
     pub clipboard: bool,
     pub shiftwidth: usize,
     pub expandtab: bool,
+    /// `:set et`/`noet`/`sw=`을 쓴 적이 있다. 없으면 `>` `<`가 문서 들여쓰기를 따른다.
+    pub indent_set: bool,
 }
 
 impl Default for Options {
@@ -110,6 +112,7 @@ impl Default for Options {
             clipboard: false,
             shiftwidth: 4,
             expandtab: false,
+            indent_set: false,
         }
     }
 }
@@ -962,10 +965,12 @@ impl Vi {
                 }
                 "et" | "expandtab" => {
                     o.expandtab = true;
+                    o.indent_set = true;
                     true
                 }
                 "noet" | "noexpandtab" => {
                     o.expandtab = false;
+                    o.indent_set = true;
                     true
                 }
                 "nu" | "number" | "nonu" | "nonumber" => true,
@@ -973,6 +978,7 @@ impl Vi {
                     Some(("sw" | "shiftwidth", v)) => match v.parse::<usize>() {
                         Ok(n) if (1..=16).contains(&n) => {
                             o.shiftwidth = n;
+                            o.indent_set = true;
                             true
                         }
                         _ => false,
@@ -1831,13 +1837,25 @@ impl Vi {
     ) {
         let buf = ed.buffer();
         let o = &sh.options;
-        let unit = if o.expandtab {
-            " ".repeat(o.shiftwidth)
+        // :set으로 정하지 않았으면 문서 들여쓰기(탭 / 공백 n칸)를 따른다.
+        let (unit, shiftwidth) = if o.indent_set {
+            let unit = if o.expandtab {
+                " ".repeat(o.shiftwidth)
+            } else {
+                "\t".to_string()
+            };
+            (unit, o.shiftwidth)
         } else {
-            "\t".to_string()
+            let unit = ed.indent_unit().to_string();
+            let width = if unit.starts_with('\t') {
+                crate::text::layout::tab_width()
+            } else {
+                unit.len()
+            };
+            (unit, width)
         };
         let unit = unit.repeat(times);
-        let width = o.shiftwidth * times;
+        let width = shiftwidth * times;
         let mut edits: Vec<(Range<usize>, String)> = Vec::new();
         for l in a..=b {
             let r = content(buf, l);
@@ -1855,7 +1873,8 @@ impl Vi {
                     let w = match ch {
                         ' ' => 1,
                         '\t' => {
-                            crate::text::layout::TAB_WIDTH - cols % crate::text::layout::TAB_WIDTH
+                            crate::text::layout::tab_width()
+                                - cols % crate::text::layout::tab_width()
                         }
                         _ => break,
                     };

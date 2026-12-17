@@ -7,8 +7,9 @@
 use std::ops::Range;
 
 use super::{Editor, Kind, Selection};
+use crate::text::Buffer;
 use crate::text::history::Spans;
-use crate::text::layout::{TAB_WIDTH, clusters};
+use crate::text::layout::{CELL, clusters, position_at, tab_width};
 
 /// 줄 앞 공백·탭 바이트 수.
 fn leading_ws(text: &str) -> usize {
@@ -47,6 +48,63 @@ fn map_sorted(positions: &[(usize, bool)], spans: &Spans) -> Vec<usize> {
             (p as isize + delta) as usize
         })
         .collect()
+}
+
+/// 문서 앞부분의 들여쓰기를 보고 들여쓰기 한 단계를 어림한다: 탭으로 들여쓴 줄이
+/// 많으면 탭, 공백이 많으면 이웃 줄 사이 들여쓰기 차이 중 가장 흔한 것(2·4·8칸).
+/// 들여쓴 줄이 거의 없으면 None.
+pub fn detect_indent(buf: &Buffer) -> Option<String> {
+    const SAMPLE: usize = 256 << 10;
+    let mut end = buf.len().min(SAMPLE);
+    while !buf.is_char_boundary(end) {
+        end -= 1;
+    }
+    let text = buf.slice(0..end);
+    let (mut tabs, mut spaces) = (0usize, 0usize);
+    // 차이 2, 4, 8칸이 나온 횟수
+    let mut deltas = [0usize; 3];
+    let mut prev = 0usize;
+    for line in text.lines().take(10_000) {
+        let rest = line.trim_start_matches([' ', '\t']);
+        if rest.is_empty() {
+            continue;
+        }
+        let ws = &line[..line.len() - rest.len()];
+        if ws.starts_with('\t') {
+            tabs += 1;
+            continue;
+        }
+        if ws.is_empty() {
+            prev = 0;
+            continue;
+        }
+        // C 주석 이어지는 줄(" * ")은 한 칸 어긋나 있으니 세지 않는다.
+        if rest.starts_with('*') && ws.len() % 2 == 1 {
+            continue;
+        }
+        spaces += 1;
+        let n = ws.bytes().take_while(|&b| b == b' ').count();
+        match n.abs_diff(prev) {
+            2 => deltas[0] += 1,
+            4 => deltas[1] += 1,
+            8 => deltas[2] += 1,
+            _ => {}
+        }
+        prev = n;
+    }
+    if tabs + spaces < 3 {
+        return None;
+    }
+    if tabs >= spaces {
+        return Some("\t".to_string());
+    }
+    // 같으면 4 > 2 > 8 순.
+    let width = [(deltas[1], 4), (deltas[0], 2), (deltas[2], 8)]
+        .into_iter()
+        .max_by_key(|&(count, w)| (count, w == 4, w == 2))
+        .filter(|&(count, _)| count > 0)
+        .map_or(4, |(_, w)| w);
+    Some(" ".repeat(width))
 }
 
 impl Editor {
@@ -199,10 +257,39 @@ impl Editor {
         });
         if multi_line {
             self.indent_lines();
+        } else if self.indent_unit.starts_with(' ') {
+            // 공백 들여쓰기: 커서마다 다음 들여쓰기 자리까지 공백을 넣는다.
+            let width = self.indent_unit.len();
+            let buf = &self.buffer;
+            let texts: Vec<String> = self
+                .sels
+                .iter()
+                .map(|s| {
+                    let at = s.range().start;
+                    let line_start = buf.line_start(buf.line_of_offset(at));
+                    // 아주 긴 줄은 앞부분만 본다 (칸 수가 틀려도 공백 수만 달라진다).
+                    let from = at.saturating_sub(4096).max(line_start);
+                    let from = (from..=at).find(|&p| buf.is_char_boundary(p)).unwrap_or(at);
+                    let column = position_at(&buf.slice(from..at), usize::MAX) / CELL;
+                    " ".repeat(width - column % width)
+                })
+                .collect();
+            let edits = self
+                .sels
+                .iter()
+                .zip(&texts)
+                .map(|(s, t)| (s.range(), t.as_str()))
+                .collect();
+            self.edit(edits, Kind::Other, self.cursors());
         } else {
             let unit = self.indent_unit.clone();
             self.insert(&unit);
         }
+    }
+
+    /// 들여쓰기 한 단계 (탭 하나 또는 공백 여럿).
+    pub fn indent_unit(&self) -> &str {
+        &self.indent_unit
     }
 
     /// 선택이 걸친 줄을 한 단계 들여쓴다 (빈 줄은 그대로).
@@ -223,7 +310,7 @@ impl Editor {
         let width = if self.indent_unit.starts_with(' ') {
             self.indent_unit.len()
         } else {
-            TAB_WIDTH
+            tab_width()
         };
         let mut spans = Spans::default();
         self.for_each_selected_line(|start, text| {
@@ -695,6 +782,28 @@ mod tests {
         e.set_cursor(0, false);
         e.insert_tab();
         assert_eq!(text(&e), "  \t\tb\n\tcd");
+    }
+
+    #[test]
+    fn tab_inserts_spaces_to_next_stop() {
+        let mut e = editor("ab\n한");
+        e.set_indent_unit("    ");
+        e.set_cursors(&[2, 6], 0);
+        e.insert_tab();
+        // ab|  → 2칸, 한(2칸 남짓)| → 나머지
+        let t = text(&e);
+        assert!(t.starts_with("ab  \n한 "), "{t:?}");
+        assert!(e.can_undo());
+    }
+
+    #[test]
+    fn detect_indent_from_text() {
+        let detect = |t: &str| super::detect_indent(&Buffer::from_bytes(t.as_bytes().to_vec()));
+        assert_eq!(detect("a\n\tb\n\tc\n\t\td\n"), Some("\t".into()));
+        assert_eq!(detect("a {\n  b {\n    c\n  }\n}\n"), Some("  ".into()));
+        assert_eq!(detect("a:\n    b\n    c\n        d\n"), Some("    ".into()));
+        assert_eq!(detect("/*\n * x\n * y\n */\nf() {\n    g\n}\n"), None);
+        assert_eq!(detect("plain\ntext\n"), None);
     }
 
     #[test]

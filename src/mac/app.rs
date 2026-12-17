@@ -14,16 +14,16 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSApplicationTerminateReply, NSControlStateValueOff, NSControlStateValueOn, NSMenuItem,
-    NSModalResponseOK, NSOpenPanel,
+    NSApplicationTerminateReply, NSControlStateValueOff, NSControlStateValueOn, NSFont,
+    NSFontManager, NSMenuItem, NSModalResponseOK, NSOpenPanel,
 };
-use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSURL};
+use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSString, NSURL};
 
 use super::codec::CfCodec;
 use super::document::{self, Document, alert};
 use super::find_panel::FindPanel;
 use super::mapper::SnapshotMapper;
-use super::{menu, prefs, recent_menu, vi_mode};
+use super::{fonts, menu, prefs, recent_menu, vi_mode};
 
 #[derive(Default)]
 struct Ivars {
@@ -190,6 +190,78 @@ define_class!(
             }
         }
 
+        /// 보기 > 글자 크게 (⌘+, ⌘=)
+        #[unsafe(method(makeTextBigger:))]
+        fn make_text_bigger(&self, _sender: Option<&AnyObject>) {
+            let size = prefs::font_size();
+            let next = SIZES.iter().copied().find(|&s| s > size + 0.01).unwrap_or(fonts::MAX_SIZE);
+            set_font(prefs::font_name().as_deref(), next);
+        }
+
+        /// 보기 > 글자 작게 (⌘-)
+        #[unsafe(method(makeTextSmaller:))]
+        fn make_text_smaller(&self, _sender: Option<&AnyObject>) {
+            let size = prefs::font_size();
+            let next = SIZES
+                .iter()
+                .rev()
+                .copied()
+                .find(|&s| s < size - 0.01)
+                .unwrap_or(fonts::MIN_SIZE);
+            set_font(prefs::font_name().as_deref(), next);
+        }
+
+        /// 보기 > 기본 크기 (⌘0)
+        #[unsafe(method(makeTextStandardSize:))]
+        fn make_text_standard_size(&self, _sender: Option<&AnyObject>) {
+            set_font(prefs::font_name().as_deref(), fonts::DEFAULT_SIZE);
+        }
+
+        /// 보기 > 글꼴… : 글꼴 패널을 지금 글꼴로 연다.
+        #[unsafe(method(showFonts:))]
+        fn show_fonts(&self, _sender: Option<&AnyObject>) {
+            let manager = NSFontManager::sharedFontManager(self.mtm());
+            if let Some(font) = current_ns_font() {
+                manager.setSelectedFont_isMultiple(&font, false);
+            }
+            // SAFETY: 표준 글꼴 패널을 띄운다.
+            unsafe { manager.orderFrontFontPanel(None) };
+        }
+
+        /// 글꼴 패널에서 고른 글꼴. 고정폭 글꼴만 받는다.
+        #[unsafe(method(changeFont:))]
+        fn change_font(&self, _sender: Option<&AnyObject>) {
+            let Some(current) = current_ns_font() else {
+                return;
+            };
+            let chosen = NSFontManager::sharedFontManager(self.mtm()).convertFont(&current);
+            let name = chosen.fontName().to_string();
+            let size = chosen.pointSize().clamp(fonts::MIN_SIZE, fonts::MAX_SIZE);
+            match fonts::font_named(&name, size) {
+                Some(font) if fonts::is_fixed_pitch(&font) => set_font(Some(&name), size),
+                _ => objc2_app_kit::NSBeep(),
+            }
+        }
+
+        /// 보기 > 공백 보기 (설정에 기억)
+        #[unsafe(method(toggleWhitespace:))]
+        fn toggle_whitespace(&self, _sender: Option<&AnyObject>) {
+            let on = !prefs::show_whitespace();
+            prefs::set_show_whitespace(on);
+            for doc in document::all() {
+                doc.editor().set_show_whitespace(on);
+            }
+        }
+
+        /// 보기 > 탭 너비 > (tag 칸)
+        #[unsafe(method(setTabWidth:))]
+        fn set_tab_width(&self, sender: Option<&NSMenuItem>) {
+            if let Some(cells) = sender.and_then(|item| usize::try_from(item.tag()).ok()) {
+                prefs::set_tab_width(cells);
+                apply_metrics();
+            }
+        }
+
         /// 편집 > 자동 들여쓰기: 모든 문서에서 켜고 끈다 (설정에 기억).
         #[unsafe(method(toggleAutoIndent:))]
         fn toggle_auto_indent(&self, _sender: Option<&AnyObject>) {
@@ -203,6 +275,24 @@ define_class!(
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
             match item.action() {
+                Some(s) if s == sel!(toggleWhitespace:) => {
+                    item.setState(if prefs::show_whitespace() {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                    true
+                }
+                Some(s) if s == sel!(setTabWidth:) => {
+                    item.setState(if item.tag() as usize == prefs::tab_width() {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                    true
+                }
+                Some(s) if s == sel!(makeTextBigger:) => prefs::font_size() < fonts::MAX_SIZE,
+                Some(s) if s == sel!(makeTextSmaller:) => prefs::font_size() > fonts::MIN_SIZE,
                 Some(s) if s == sel!(toggleAutoIndent:) => {
                     item.setState(if prefs::auto_indent() {
                         NSControlStateValueOn
@@ -228,6 +318,34 @@ define_class!(
         }
     }
 );
+
+/// 글자 크게·작게가 지나가는 크기.
+const SIZES: [f64; 17] = [
+    8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 16.0, 18.0, 20.0, 24.0, 28.0, 32.0, 36.0, 48.0, 64.0,
+    72.0,
+];
+
+/// 글꼴을 기억하고 모든 창에 바로 쓴다.
+fn set_font(name: Option<&str>, size: f64) {
+    prefs::set_font(name, size);
+    apply_metrics();
+}
+
+/// 설정에서 글꼴 측정값을 다시 만들어 모든 창에 쓴다.
+fn apply_metrics() {
+    fonts::rebuild();
+    for doc in document::all() {
+        doc.editor().apply_metrics();
+    }
+}
+
+/// 지금 편집 글꼴을 NSFont로.
+fn current_ns_font() -> Option<Retained<NSFont>> {
+    let font = fonts::current().font.clone();
+    // SAFETY: 유효한 글꼴의 이름과 크기를 읽는다.
+    let (name, size) = unsafe { (font.post_script_name().to_string(), font.size()) };
+    NSFont::fontWithName_size(&NSString::from_str(&name), size)
+}
 
 impl AppDelegate {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {

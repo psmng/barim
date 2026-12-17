@@ -29,18 +29,16 @@ thread_local! {
     static MEASURER: RefCell<Option<Measurer>> = const { RefCell::new(None) };
 }
 
-/// 편집 뷰의 글꼴 속성과 한 칸 폭으로 글자 폭 재기를 켠다. 처음 한 번만 효과가 있다.
+/// 편집 글꼴 속성과 한 칸 폭으로 글자 폭 재기를 켠다. 글꼴을 바꾸면 다시 불러
+/// 잰 값을 모두 버린다.
 pub fn install(attributes: CFRetained<CFDictionary<CFString, CFType>>, char_width: f64) {
     MEASURER.with(|m| {
-        let mut m = m.borrow_mut();
-        if m.is_none() {
-            *m = Some(Measurer {
-                attributes,
-                char_width,
-                chars: HashMap::new(),
-                clusters: HashMap::new(),
-            });
-        }
+        *m.borrow_mut() = Some(Measurer {
+            attributes,
+            char_width,
+            chars: HashMap::new(),
+            clusters: HashMap::new(),
+        });
     });
     layout::set_measure(measure);
 }

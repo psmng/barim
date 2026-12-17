@@ -111,6 +111,33 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
         }
     }
 
+    let view_menu = add_submenu(
+        &bar,
+        mtm,
+        ns_string!("보기"),
+        &[
+            Some(("글자 크게", sel!(makeTextBigger:), "+")),
+            Some(("글자 작게", sel!(makeTextSmaller:), "-")),
+            Some(("기본 크기", sel!(makeTextStandardSize:), "0")),
+            Some(("글꼴…", sel!(showFonts:), "t")),
+            None,
+            Some(("공백 보기", sel!(toggleWhitespace:), "")),
+        ],
+    );
+    view_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    view_menu.addItem(&tagged_menu(
+        mtm,
+        "탭 너비",
+        sel!(setTabWidth:),
+        &[("2칸", 2), ("4칸", 4), ("8칸", 8)],
+    ));
+    view_menu.addItem(&tagged_menu(
+        mtm,
+        "들여쓰기",
+        sel!(setIndent:),
+        &[("탭", 0), ("공백 2칸", 2), ("공백 4칸", 4), ("공백 8칸", 8)],
+    ));
+
     let window_menu = add_submenu(
         &bar,
         mtm,
@@ -183,23 +210,38 @@ fn encoding_menu(mtm: MainThreadMarker, title: &str, action: Sel) -> Retained<NS
 
 /// 줄바꿈 바꾸기 하위 메뉴. tag 0 = LF, 1 = CRLF.
 fn line_ending_menu(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
-    let title = ns_string!("줄바꿈");
-    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), title);
-    for (tag, label) in ["LF (macOS·Linux)", "CRLF (Windows)"].iter().enumerate() {
-        // SAFETY: 편집 뷰에 정의된 셀렉터.
+    tagged_menu(
+        mtm,
+        "줄바꿈",
+        sel!(setLineEnding:),
+        &[("LF (macOS·Linux)", 0), ("CRLF (Windows)", 1)],
+    )
+}
+
+/// 항목마다 tag가 다른 하위 메뉴 (같은 동작).
+fn tagged_menu(
+    mtm: MainThreadMarker,
+    title: &str,
+    action: Sel,
+    items: &[(&str, isize)],
+) -> Retained<NSMenuItem> {
+    let title = NSString::from_str(title);
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &title);
+    for &(label, tag) in items {
+        // SAFETY: 편집 뷰나 앱 델리게이트에 정의된 셀렉터.
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
                 &NSString::from_str(label),
-                Some(sel!(setLineEnding:)),
+                Some(action),
                 ns_string!(""),
             )
         };
-        item.setTag(tag as isize);
+        item.setTag(tag);
         menu.addItem(&item);
     }
     let holder = NSMenuItem::new(mtm);
-    holder.setTitle(title);
+    holder.setTitle(&title);
     holder.setSubmenu(Some(&menu));
     holder
 }

@@ -10,12 +10,25 @@
 //! ㅎ+ㅏ+ㄴ, e+결합 악센트, 이모지 이음 시퀀스) 중간에 서지 않는다 ([`Joiner`]).
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// 한 칸을 나누는 단위 수. 위치는 모두 이 단위로 센다.
 pub const CELL: usize = 4096;
 
-/// 탭 간격 (칸 수).
+/// 탭 간격 기본값 (칸 수).
 pub const TAB_WIDTH: usize = 4;
+
+static TAB: AtomicUsize = AtomicUsize::new(TAB_WIDTH);
+
+/// 탭 간격 (칸 수). 앱 설정으로 바꿀 수 있다 ([`set_tab_width`]).
+pub fn tab_width() -> usize {
+    TAB.load(Ordering::Relaxed)
+}
+
+/// 탭 간격을 정한다 (1–16칸). 플랫폼은 같은 간격으로 탭을 그려야 한다.
+pub fn set_tab_width(cells: usize) {
+    TAB.store(cells.clamp(1, 16), Ordering::Relaxed);
+}
 
 /// 한 줄에서 화면에 그리는 최대 글자 수. 수 MB짜리 한 줄에서도 멈추지 않도록 자른다.
 pub const MAX_DRAW_CHARS: usize = 4096;
@@ -119,7 +132,10 @@ impl Joiner {
 /// 앞 글자에 붙는 글자는 묶음의 첫 글자 폭에 들어 있다고 보고 [`clusters`]가 0으로 센다.
 pub fn char_width(ch: char, position: usize) -> usize {
     match ch {
-        '\t' => TAB_WIDTH * CELL - position % (TAB_WIDTH * CELL),
+        '\t' => {
+            let tab = tab_width() * CELL;
+            tab - position % tab
+        }
         c if c.is_ascii() => CELL,
         c if is_extending(c) || is_zero_width(c) => 0,
         c => measured(c.encode_utf8(&mut [0; 4])),
@@ -202,7 +218,7 @@ pub fn byte_at_position(line: &str, target: usize) -> usize {
 }
 
 /// 화면에 그릴 문자열. 줄 끝 `\r`을 빼고, 너무 긴 줄은 자른다. 탭은 그대로 두고
-/// 플랫폼이 [`TAB_WIDTH`]칸 간격의 탭 자리로 그린다 (앞 글자 폭이 칸의 배수가 아니어도 맞도록).
+/// 플랫폼이 [`tab_width`]칸 간격의 탭 자리로 그린다 (앞 글자 폭이 칸의 배수가 아니어도 맞도록).
 /// `marked`가 있으면 그 바이트 위치에 조합 중인 글자를 끼워 넣는다.
 pub struct DisplayLine {
     pub text: String,
