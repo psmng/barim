@@ -8,6 +8,8 @@
 #                   "Developer ID Application: …"을 주면 hardened runtime + 타임스탬프로 서명.
 #   NOTARY_PROFILE  `xcrun notarytool store-credentials`로 저장한 프로필 이름.
 #                   주면 공증을 받고 번들에 붙인다 (Developer ID 서명 필요).
+#   NOTARY_KEY_FILE, NOTARY_KEY_ID, NOTARY_ISSUER
+#                   프로필 대신 App Store Connect API 키(.p8)로 공증 (CI에서 쓴다).
 #   UNIVERSAL=1     Apple Silicon + Intel 겸용 바이너리 (rustup target add x86_64-apple-darwin 필요).
 #
 # 결과: target/release/bundle/barim.app 와 배포용 barim-<버전>.zip
@@ -72,8 +74,13 @@ rm -f "$ZIP"
 ditto -c -k --keepParent "$APP" "$ZIP"
 
 # 6) 공증 (선택)
-if [ -n "${NOTARY_PROFILE:-}" ]; then
-    xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+if [ -n "${NOTARY_PROFILE:-}" ] || [ -n "${NOTARY_KEY_FILE:-}" ]; then
+    if [ -n "${NOTARY_PROFILE:-}" ]; then
+        xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+    else
+        xcrun notarytool submit "$ZIP" --key "$NOTARY_KEY_FILE" \
+            --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait
+    fi
     xcrun stapler staple "$APP"
     rm -f "$ZIP"
     ditto -c -k --keepParent "$APP" "$ZIP"

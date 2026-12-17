@@ -54,6 +54,13 @@
 - 바꾸기: `:s/패턴/글/[g i I n e]`, `:%s`, `:'<,'>s`, `:2,5s`, `:.,+3s`, 다시 하기 `&` `:&&`. 글에서 `\1` `&`, 줄바꿈 `\r`
 - 명령: `:w :q :q! :wq :x :{줄} :$ :u :red :noh`, `:set ic scs et sw=4 cb=unnamed` (설정은 기억)
 
+## 설치
+
+[Releases](https://github.com/psmng/barim/releases)에서 `barim-버전.zip`을 받아 풀고 `barim.app`을 `/Applications`로 옮긴다
+(Apple Silicon과 Intel 겸용). Developer ID 서명이 없는 판이면 처음 열 때 macOS가 막는다:
+한 번 열어 본 뒤 시스템 설정 > 개인정보 보호 및 보안에서 "그래도 열기"를 누르면 된다.
+`barim --version`은 창을 띄우지 않고 버전만 찍는다.
+
 ## 빌드
 
 macOS 11 이상, [rustup](https://rustup.rs)으로 설치한 Rust가 필요하다.
@@ -78,6 +85,18 @@ SIGN_IDENTITY="Developer ID Application: 이름 (팀ID)" NOTARY_PROFILE=barim-no
 
 `UNIVERSAL=1`을 주면 Intel Mac용까지 든 겸용 바이너리를 만든다
 (`rustup target add x86_64-apple-darwin` 필요).
+
+### CI와 릴리스
+
+- `.github/workflows/ci.yml`: develop에 올릴 때와 master로 가는 PR마다 맥에서 서식, clippy, 테스트,
+  vi 무작위 키 시험, Intel 빌드, 번들을 검사하고 바이너리 크기를 요약에 적는다. 만든 앱 zip은 7일간 받을 수 있다.
+- `.github/workflows/release.yml`: `Cargo.toml`의 버전과 같은 태그(예: `v0.1.0`)를 올리면 겸용 앱을 만들어
+  GitHub 릴리스에 올린다. 설명은 `CHANGELOG.md`의 그 버전 부분이다.
+  저장소 Secrets에 `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`(Developer ID 인증서)가 있으면 그것으로 서명하고,
+  `NOTARY_KEY`, `NOTARY_KEY_ID`, `NOTARY_ISSUER`(App Store Connect API 키)까지 있으면 공증도 받는다.
+  없으면 ad-hoc 서명이다.
+
+새 버전을 낼 때: `Cargo.toml` 버전과 `CHANGELOG.md`를 고쳐 master에 합친 뒤 `git tag v버전 && git push origin v버전`.
 
 ## 아이콘
 

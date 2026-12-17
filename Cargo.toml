@@ -1,6 +1,6 @@
 [package]
 name = "barim"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 description = "A super lightweight text editor for macOS"
 license = "MIT"
