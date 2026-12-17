@@ -20,6 +20,7 @@ pub struct Ivars {
     find_field: Retained<NSTextField>,
     replace_field: Retained<NSTextField>,
     case_box: Retained<NSButton>,
+    regex_box: Retained<NSButton>,
     status: Retained<NSTextField>,
 }
 
@@ -84,7 +85,7 @@ define_class!(
 
 /// 패널 내용 크기와 배치 (포인트, 왼쪽 아래가 원점).
 const WIDTH: f64 = 470.0;
-const HEIGHT: f64 = 150.0;
+const HEIGHT: f64 = 176.0;
 const MARGIN: f64 = 14.0;
 const LABEL_W: f64 = 56.0;
 const BUTTON_W: f64 = 120.0;
@@ -129,9 +130,28 @@ impl FindPanel {
         let case_box = unsafe {
             NSButton::checkboxWithTitle_target_action(ns_string!("대소문자 구분"), None, None, mtm)
         };
-        case_box.setFrame(frame(field_x, row(2.0), field_w, ROW_H));
+        case_box.setFrame(frame(field_x, row(2.0), field_w / 2.0, ROW_H));
+        // SAFETY: 위와 같다.
+        let regex_box = unsafe {
+            NSButton::checkboxWithTitle_target_action(ns_string!("정규식"), None, None, mtm)
+        };
+        regex_box.setFrame(frame(
+            field_x + field_w / 2.0,
+            row(2.0),
+            field_w / 2.0,
+            ROW_H,
+        ));
+        regex_box.setToolTip(Some(ns_string!(
+            "예: \\d+  ^\\s*$  (\\w+)=(\\w+)\n바꾸기에서 $1 $2, 줄바꿈 \\n, 탭 \\t"
+        )));
         let status = NSTextField::labelWithString(ns_string!(""), mtm);
-        status.setFrame(frame(field_x, row(3.0) + 3.0, field_w, ROW_H - 6.0));
+        // 상태 줄은 맨 아래 한 줄 전체 (정규식 오류 글이 길어도 잘리지 않게).
+        status.setFrame(frame(
+            MARGIN,
+            row(4.0) + 3.0,
+            WIDTH - 2.0 * MARGIN,
+            ROW_H - 6.0,
+        ));
 
         let content = panel.contentView().expect("패널에는 내용 뷰가 있다");
         for view in [&*find_label, &*replace_label] {
@@ -141,6 +161,7 @@ impl FindPanel {
             content.addSubview(view);
         }
         content.addSubview(&case_box);
+        content.addSubview(&regex_box);
         content.addSubview(&status);
 
         let ivars = Ivars {
@@ -148,6 +169,7 @@ impl FindPanel {
             find_field,
             replace_field,
             case_box,
+            regex_box,
             status,
         };
         let this: Retained<Self> = {
@@ -222,17 +244,29 @@ impl FindPanel {
         document::current(self.mtm()).map(|doc| doc.editor().clone())
     }
 
+    /// 입력칸과 체크로 찾기를 만든다. 정규식이 틀렸으면 상태 줄에 알리고 None.
     fn searcher(&self) -> Option<Searcher> {
         let iv = self.ivars();
         let needle = iv.find_field.stringValue().to_string();
         let case_sensitive = iv.case_box.state() == NSControlStateValueOn;
+        if iv.regex_box.state() == NSControlStateValueOn && !needle.is_empty() {
+            return match Searcher::regex(&needle, case_sensitive) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    self.set_status(&e);
+                    None
+                }
+            };
+        }
         Searcher::new(&needle, case_sensitive)
     }
 
     fn set_status(&self, message: &str) {
-        self.ivars()
-            .status
-            .setStringValue(&NSString::from_str(message));
+        let status = &self.ivars().status;
+        let text = NSString::from_str(message);
+        status.setStringValue(&text);
+        // 그래도 넘치면 마우스를 올려 전부 볼 수 있게.
+        status.setToolTip((!message.is_empty()).then_some(&*text));
     }
 }
 

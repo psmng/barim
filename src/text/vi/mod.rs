@@ -9,6 +9,7 @@
 //! 레지스터·마지막 찾기·`.` 반복은 문서(창)끼리 나눠 쓴다 ([`Shared`]).
 
 mod parse;
+pub mod pattern;
 pub mod text;
 
 use std::collections::HashMap;
@@ -117,8 +118,6 @@ impl Default for Options {
 struct Search {
     pattern: String,
     forward: bool,
-    /// * # 처럼 낱말 전체만.
-    whole: bool,
 }
 
 /// 문서끼리 나눠 쓰는 vi 상태.
@@ -130,6 +129,8 @@ pub struct Shared {
     /// `.`으로 되풀이할 마지막 변경과 그때 입력한 글자.
     repeat: Option<(Command, Option<String>)>,
     last_insert: String,
+    /// 마지막 `:s`의 (vim 패턴, 바꿀 글).
+    substitute: Option<(String, String)>,
     pub options: Options,
 }
 
@@ -598,11 +599,9 @@ impl Vi {
             sh.search = Some(Search {
                 pattern: pattern.to_string(),
                 forward,
-                whole: false,
             });
         } else if let Some(s) = &mut sh.search {
             s.forward = forward;
-            s.whole = false;
         }
         let from = ed.head();
         match self.search(sh, ed, from, false, 1) {
@@ -620,24 +619,24 @@ impl Vi {
         if cmd.is_empty() {
             return Effect::None;
         }
-        // 한글 자판인 채로 친 명령 (`:ㅈ` = `:w`)은 영문 자리로 바꿔 읽는다.
-        let converted;
-        let cmd = if cmd.starts_with(is_hangul) {
-            converted = dubeolsik_to_qwerty(cmd);
-            converted.as_str()
-        } else {
-            cmd
+        // 한글 자판인 채로 친 명령 (`:ㅈ` = `:w`, `:%ㄴ/사과/귤/`)은 명령 이름을 영문
+        // 자리로 바꿔 읽는다. `:s`의 패턴·바꿀 글 속 한글은 그대로 둔다.
+        let converted = korean_command(cmd);
+        let cmd = converted.as_str();
+        let (range, used) = match self.parse_range(ed, cmd) {
+            Ok(r) => r,
+            Err(e) => {
+                self.notify(e, true);
+                return Effect::Beep;
+            }
         };
-        let buf = ed.buffer();
-        if let Ok(n) = cmd.parse::<usize>() {
-            let line = n.saturating_sub(1).min(last_line(buf));
-            self.jump = Some(ed.head());
-            ed.set_cursor(first_non_blank(buf, line), false);
-            return Effect::None;
-        }
-        if cmd == "$" {
-            let line = last_line(buf);
-            ed.set_cursor(first_non_blank(buf, line), false);
+        let cmd = cmd[used..].trim_start();
+        if cmd.is_empty() {
+            // `:12`, `:$`, `:'a` 처럼 범위만 있으면 그 줄로.
+            if let Some((_, line)) = range {
+                self.jump = Some(ed.head());
+                ed.set_cursor(first_non_blank(ed.buffer(), line), false);
+            }
             return Effect::None;
         }
         let name_len = cmd
@@ -648,6 +647,16 @@ impl Vi {
         let rest = &cmd[name_len..];
         let bang = rest.starts_with('!');
         let arg = rest.trim_start_matches('!').trim();
+        if matches!(name, "s" | "su" | "substitute") || cmd.starts_with('&') {
+            let line = line_of(ed.buffer(), ed.head());
+            let range = range.unwrap_or((line, line));
+            let rest = if cmd.starts_with('&') { "" } else { rest };
+            return self.substitute_command(sh, ed, range, rest);
+        }
+        if range.is_some() {
+            self.notify(format!("범위를 쓸 수 없는 명령: {cmd}"), true);
+            return Effect::Beep;
+        }
         match name {
             "w" | "write" | "wa" | "wall" if arg.is_empty() => Effect::Save,
             "q" | "quit" | "clo" | "close" | "qa" | "qall" | "quitall" if arg.is_empty() => {
@@ -674,6 +683,238 @@ impl Vi {
                 Effect::Beep
             }
         }
+    }
+
+    /// ex 줄 범위 (`%`, `.`, `$`, `12`, `'a`, `'<,'>`, `.+2`, `-1` 등). 0부터 센
+    /// (첫 줄, 끝 줄)과 읽은 길이. 범위가 없으면 None.
+    #[allow(clippy::type_complexity)]
+    fn parse_range(
+        &self,
+        ed: &Editor,
+        cmd: &str,
+    ) -> Result<(Option<(usize, usize)>, usize), String> {
+        let buf = ed.buffer();
+        let last = last_line(buf);
+        if cmd.starts_with('%') {
+            return Ok((Some((0, last_real_line(buf))), 1));
+        }
+        let cur = line_of(buf, ed.head());
+        let (a, mut used) = self.parse_address(ed, cmd)?;
+        let mut range = a.map(|a| (a, a));
+        if cmd[used..].starts_with([',', ';']) {
+            used += 1;
+            let (b, n) = self.parse_address(ed, &cmd[used..])?;
+            used += n;
+            range = Some((a.unwrap_or(cur), b.unwrap_or(cur)));
+        }
+        Ok((
+            range.map(|(a, b)| (a.min(b).min(last), a.max(b).min(last))),
+            used,
+        ))
+    }
+
+    /// 줄 주소 하나: 바탕(숫자 . $ 'x)과 +n -n. 없으면 (None, 0).
+    fn parse_address(&self, ed: &Editor, text: &str) -> Result<(Option<usize>, usize), String> {
+        let buf = ed.buffer();
+        let cur = line_of(buf, ed.head()) as isize;
+        let b = text.as_bytes();
+        let mut i = 0;
+        let digits = |i: &mut usize| -> Option<isize> {
+            let start = *i;
+            while *i < b.len() && b[*i].is_ascii_digit() {
+                *i += 1;
+            }
+            text[start..*i].parse::<isize>().ok()
+        };
+        let mut line: Option<isize> = match b.first() {
+            Some(b'0'..=b'9') => digits(&mut i).map(|n| n - 1),
+            Some(b'.') => {
+                i = 1;
+                Some(cur)
+            }
+            Some(b'$') => {
+                i = 1;
+                Some(last_real_line(buf) as isize)
+            }
+            Some(b'\'') => {
+                let Some(c) = text[1..].chars().next() else {
+                    return Err("표시 이름이 없습니다".into());
+                };
+                i = 1 + c.len_utf8();
+                let at = match c {
+                    '<' | '>' => {
+                        let Some((_, a, h)) = self.last_visual else {
+                            return Err("고른 적이 없습니다 ('<, '>)".into());
+                        };
+                        if c == '<' { a.min(h) } else { a.max(h) }
+                    }
+                    '\'' | '`' => self.jump.unwrap_or(ed.head()),
+                    c if c.is_ascii_alphabetic() => match self.marks.get(&c.to_ascii_lowercase()) {
+                        Some(&at) => at,
+                        None => return Err(format!("표시가 없습니다: '{c}")),
+                    },
+                    c => return Err(format!("알 수 없는 표시: '{c}")),
+                };
+                Some(line_of(buf, at.min(buf.len())) as isize)
+            }
+            _ => None,
+        };
+        while i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            let sign = if b[i] == b'+' { 1 } else { -1 };
+            i += 1;
+            let n = digits(&mut i).unwrap_or(1);
+            line = Some(line.unwrap_or(cur) + sign * n);
+        }
+        Ok((line.map(|l| l.max(0) as usize), i))
+    }
+
+    /// `:s/패턴/바꿀 글/플래그`. 빈 인자면 마지막 `:s`를 다시 (플래그 없이).
+    fn substitute_command(
+        &mut self,
+        sh: &mut Shared,
+        ed: &mut Editor,
+        range: (usize, usize),
+        rest: &str,
+    ) -> Effect {
+        let rest = rest.trim_start();
+        let Some(delim) = rest.chars().next().filter(|c| {
+            !c.is_alphanumeric() && !c.is_whitespace() && !matches!(c, '\\' | '"' | '|')
+        }) else {
+            // `:s`, `:&`, `:s g` 등: 마지막 :s를 다시
+            let Some((pat, rep)) = sh.substitute.clone() else {
+                self.notify("앞서 바꾼 것이 없습니다", true);
+                return Effect::Beep;
+            };
+            let flags = rest.trim_start_matches('&').trim().to_string();
+            return self.substitute(sh, ed, range, &pat, &rep, &flags);
+        };
+        let body = &rest[delim.len_utf8()..];
+        let (pat, after) = split_unescaped(body, delim);
+        let (rep, flags) = match after {
+            Some(after) => {
+                let (rep, flags) = split_unescaped(after, delim);
+                (rep, flags.unwrap_or(""))
+            }
+            None => (String::new(), ""),
+        };
+        // 다른 구분자를 `\구분자`로 쓴 것은 글자 그대로.
+        let rep = if delim == '/' {
+            rep
+        } else {
+            rep.replace(&format!("\\{delim}"), &delim.to_string())
+        };
+        let pat = if pat.is_empty() {
+            match &sh.search {
+                Some(s) => s.pattern.clone(),
+                None => {
+                    self.notify("찾을 말이 없습니다", true);
+                    return Effect::Beep;
+                }
+            }
+        } else {
+            pat
+        };
+        let flags = dubeolsik_to_qwerty(flags.trim());
+        self.substitute(sh, ed, range, &pat, &rep, &flags)
+    }
+
+    /// `range` 줄들에서 vim 패턴 `pat`을 `rep`로 바꾼다. 플래그: g(줄마다 모두),
+    /// i/I(대소문자 무시/구분), n(세기만), e(없어도 오류 아님), c는 묻지 않고 바꾼다.
+    fn substitute(
+        &mut self,
+        sh: &mut Shared,
+        ed: &mut Editor,
+        range: (usize, usize),
+        pat: &str,
+        rep: &str,
+        flags: &str,
+    ) -> Effect {
+        if let Some(bad) = flags.chars().find(|c| !"gciIne&".contains(*c)) {
+            self.notify(format!("알 수 없는 플래그: {bad}"), true);
+            return Effect::Beep;
+        }
+        let mut options = sh.options.clone();
+        if flags.contains('i') {
+            options.ignorecase = true;
+            options.smartcase = false;
+        } else if flags.contains('I') {
+            options.ignorecase = false;
+        }
+        let searcher = match vim_searcher(pat, &options, false) {
+            Ok(s) => s,
+            Err(e) => {
+                self.notify(e, true);
+                return Effect::Beep;
+            }
+        };
+        sh.search = Some(Search {
+            pattern: pat.to_string(),
+            forward: true,
+        });
+        sh.substitute = Some((pat.to_string(), rep.to_string()));
+        let buf = ed.buffer();
+        // 파일 끝 줄바꿈 뒤의 빈 "줄"은 vim처럼 줄로 치지 않는다.
+        // (그 줄 하나만 고른 경우는 그대로: 커서가 그 빈 줄에 있을 때.)
+        let last = last_real_line(buf);
+        let range = if range.0 < range.1 {
+            (range.0.min(last), range.1.min(last))
+        } else {
+            range
+        };
+        // 시작은 줄 끝까지, 끝은 줄바꿈까지 (`\n`으로 줄을 합칠 수 있게).
+        let starts = buf.line_start(range.0)..content(buf, range.1).end;
+        let end_limit = if range.1 < last_line(buf) {
+            buf.line_start(range.1 + 1)
+        } else {
+            buf.len()
+        };
+        let template = pattern::translate_replacement(rep);
+        let found = searcher
+            .searcher
+            .replacements(buf, starts, end_limit, &template, false);
+        let global = flags.contains('g');
+        let mut last_line_seen = None;
+        let plan = found.filter(|_, r| {
+            if !searcher.accepts(buf, &r) {
+                return false;
+            }
+            let l = buf.line_of_offset(r.start);
+            let keep = global || last_line_seen != Some(l);
+            last_line_seen = Some(l);
+            keep
+        });
+        if plan.is_empty() {
+            if flags.contains('e') {
+                return Effect::None;
+            }
+            self.notify(format!("찾을 수 없음: {pat}"), true);
+            return Effect::Beep;
+        }
+        let count = plan.len();
+        let mut lines: Vec<usize> = (0..count)
+            .map(|i| buf.line_of_offset(plan.range(i).start))
+            .collect();
+        lines.dedup();
+        if flags.contains('n') {
+            self.notify(format!("{count}곳 일치 ({}줄)", lines.len()), false);
+            return Effect::None;
+        }
+        // 바꾼 뒤 마지막으로 바꾼 줄의 첫 글자로 (vim과 같음).
+        let shift: isize = (0..count - 1)
+            .map(|i| plan.inserted(i).len() as isize - plan.range(i).len() as isize)
+            .sum();
+        let last_start = (plan.range(count - 1).start as isize + shift).max(0) as usize;
+        self.jump = Some(ed.head());
+        ed.begin_group();
+        ed.apply_replacements(plan);
+        ed.end_group();
+        let buf = ed.buffer();
+        let line = line_of(buf, last_start.min(buf.len()));
+        ed.set_cursor(first_non_blank(buf, line), false);
+        if count > 1 {
+            self.notify(format!("{count}곳을 바꿨습니다 ({}줄)", lines.len()), false);
+        }
+        Effect::None
     }
 
     fn set_options(&mut self, sh: &mut Shared, arg: &str) {
@@ -906,7 +1147,8 @@ impl Vi {
                 self.mode = Mode::Visual(kind);
             }
             Action::CommandLine(prefix) => {
-                if let Mode::Visual(_) = self.mode {
+                let from_visual = matches!(self.mode, Mode::Visual(_));
+                if from_visual {
                     self.exit_visual();
                     ed.set_cursor(cur, false);
                 }
@@ -914,6 +1156,18 @@ impl Vi {
                 self.prefix = prefix;
                 self.command.clear();
                 self.marked.clear();
+                // 비주얼에서 `:`면 고른 줄 범위를 미리 채운다 (vim과 같음).
+                if from_visual && prefix == ':' {
+                    self.command.push_str("'<,'>");
+                }
+            }
+            Action::RepeatSubstitute => {
+                let Some((pat, rep)) = sh.substitute.clone() else {
+                    self.notify("앞서 바꾼 것이 없습니다", true);
+                    return Effect::Beep;
+                };
+                let line = line_of(ed.buffer(), cur);
+                return self.substitute(sh, ed, (line, line), &pat, &rep, "");
             }
             Action::SetMark(c) => {
                 if !c.is_ascii_alphabetic() {
@@ -1228,9 +1482,8 @@ impl Vi {
             Motion::SearchWord(forward) => {
                 let (_, word) = text::keyword_at(buf, from)?;
                 sh.search = Some(Search {
-                    pattern: word,
+                    pattern: format!("\\<{}\\>", pattern::escape_vim(&word)),
                     forward,
-                    whole: true,
                 });
                 (self.search(sh, ed, from, false, n)?, Kind::Exclusive)
             }
@@ -1268,40 +1521,33 @@ impl Vi {
         };
         let forward = s.forward != reverse;
         let o = &sh.options;
-        let case_sensitive =
-            !o.ignorecase || (o.smartcase && s.pattern.chars().any(char::is_uppercase));
-        let searcher = Searcher::new(&s.pattern, case_sensitive)?;
-        let len = searcher.needle_len();
+        let searcher = match vim_searcher(&s.pattern, o, true) {
+            Ok(searcher) => searcher,
+            Err(e) => {
+                self.notify(e, true);
+                return None;
+            }
+        };
         let mut at = from;
         let mut wrapped = false;
         for _ in 0..count {
-            let first = None::<usize>;
-            let mut probe = at;
-            let mut first = first;
-            loop {
-                let m = if forward {
-                    searcher.find_next(buf, char_end(buf, probe).min(buf.len()))
-                } else {
-                    searcher.find_prev(buf, (probe + len - 1).min(buf.len()))
-                };
-                let Some(m) = m else {
-                    self.notify(format!("찾을 수 없음: {}", s.pattern), true);
-                    return None;
-                };
-                if (forward && m.start <= probe) || (!forward && m.start >= probe) {
-                    wrapped = true;
-                }
-                if !s.whole || is_whole_word(buf, &m) {
-                    at = m.start;
-                    break;
-                }
-                if first == Some(m.start) {
-                    self.notify(format!("찾을 수 없음: {}", s.pattern), true);
-                    return None;
-                }
-                first.get_or_insert(m.start);
-                probe = m.start;
+            // `\<` `\>` 조건은 찾는 동안 함께 본다 (한 번만 훑는다).
+            let accept = |m: &Range<usize>| searcher.accepts(buf, m);
+            let m = if forward {
+                searcher
+                    .searcher
+                    .find_next_by(buf, char_end(buf, at).min(buf.len()), accept)
+            } else {
+                searcher.searcher.find_prev_start_by(buf, at, accept)
+            };
+            let Some(m) = m else {
+                self.notify(format!("찾을 수 없음: {}", s.pattern), true);
+                return None;
+            };
+            if (forward && m.start <= at) || (!forward && m.start >= at) {
+                wrapped = true;
             }
+            at = m.start;
         }
         if wrapped {
             let text = if forward {
@@ -2317,6 +2563,154 @@ fn char_end_in_line(buf: &crate::text::Buffer, off: usize) -> usize {
     }
 }
 
+/// `text`를 앞쪽의 역슬래시 없는 `delim`에서 나눈다 (앞, 뒤). 앞쪽의 `\delim`은 그대로 둔다.
+fn split_unescaped(text: &str, delim: char) -> (String, Option<&str>) {
+    let mut out = String::new();
+    let mut chars = text.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            out.push(c);
+            if let Some((_, n)) = chars.next() {
+                out.push(n);
+            }
+        } else if c == delim {
+            return (out, Some(&text[i + c.len_utf8()..]));
+        } else {
+            out.push(c);
+        }
+    }
+    (out, None)
+}
+
+/// 마지막 줄 번호. 문서가 줄바꿈으로 끝나면 그 뒤의 빈 줄은 빼고 센다 (vim의 `$`).
+fn last_real_line(buf: &crate::text::Buffer) -> usize {
+    let last = last_line(buf);
+    if last > 0 && buf.line_start(last) == buf.len() {
+        last - 1
+    } else {
+        last
+    }
+}
+
+/// vim 패턴으로 만든 찾기와, 정규식으로 못 나타내는 맨 앞·뒤 낱말 경계.
+struct VimSearch {
+    searcher: Searcher,
+    word_start: bool,
+    word_end: bool,
+}
+
+impl VimSearch {
+    /// 일치가 `\<` `\>` 조건에 맞는지. 한글 등 영문 아닌 낱말도, 글자 종류가 바뀌는
+    /// 곳(`foo는`의 foo 뒤)도 낱말 경계로 본다 (vim과 같음).
+    fn accepts(&self, buf: &crate::text::Buffer, m: &Range<usize>) -> bool {
+        let edge = |outside: Option<char>, inside: Option<char>| match (outside, inside) {
+            (_, None) => false,
+            (None, Some(a)) => is_word(a),
+            (Some(b), Some(a)) => {
+                is_word(a) && (!is_word(b) || text::class_of(b, false) != text::class_of(a, false))
+            }
+        };
+        (!self.word_start || edge(char_before(buf, m.start), char_at(buf, m.start)))
+            && (!self.word_end || edge(char_at(buf, m.end), char_before(buf, m.end)))
+    }
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// `at` 앞 글자 (바이트로 읽어 글자열을 만들지 않는다).
+fn char_before(buf: &crate::text::Buffer, at: usize) -> Option<char> {
+    let at = at.min(buf.len());
+    if at == 0 {
+        return None;
+    }
+    // 바로 앞 글자 하나의 시작까지만 (UTF-8 글자는 4바이트 이하).
+    let from = clamp_boundary(buf, at - 1);
+    decode(buf, from..at, true)
+}
+
+/// `at`의 글자.
+fn char_at(buf: &crate::text::Buffer, at: usize) -> Option<char> {
+    let at = at.min(buf.len());
+    let mut end = (at + 4).min(buf.len());
+    while end > at && !buf.is_char_boundary(end) {
+        end -= 1;
+    }
+    decode(buf, at..end, false)
+}
+
+fn decode(buf: &crate::text::Buffer, r: Range<usize>, last: bool) -> Option<char> {
+    let mut bytes = [0u8; 4];
+    let mut n = 0;
+    for b in buf.bytes_in(r).take(4) {
+        bytes[n] = b;
+        n += 1;
+    }
+    let t = std::str::from_utf8(&bytes[..n]).ok()?;
+    if last {
+        t.chars().next_back()
+    } else {
+        t.chars().next()
+    }
+}
+
+/// vim 패턴으로 찾기를 만든다 (`ignorecase`·`smartcase`, `\c` `\C` 반영).
+/// `literal`이면 특수 글자가 없는 말은 빠른 그대로 찾기로 (바꾸기에는 못 쓴다).
+fn vim_searcher(vim_pattern: &str, o: &Options, literal: bool) -> Result<VimSearch, String> {
+    let tr = pattern::translate(vim_pattern);
+    let case_sensitive = tr
+        .case_sensitive
+        .unwrap_or(!o.ignorecase || (o.smartcase && tr.has_upper));
+    let fast = tr
+        .literal
+        .as_deref()
+        .filter(|_| literal)
+        .and_then(|l| Searcher::new(l, case_sensitive));
+    let searcher = match fast {
+        Some(s) => s,
+        None => Searcher::regex(&tr.regex, case_sensitive)
+            .or_else(|e| {
+                // `\<\>`처럼 경계만 있으면 빈 식이 된다.
+                if tr.regex.is_empty() {
+                    Searcher::regex("(?:)", case_sensitive)
+                } else {
+                    Err(e)
+                }
+            })
+            .map_err(|e| e.replace("정규식", "패턴"))?,
+    };
+    Ok(VimSearch {
+        searcher,
+        word_start: tr.word_start,
+        word_end: tr.word_end,
+    })
+}
+
+/// 한글 자판으로 친 ex 명령의 이름(과 `:s`가 아니면 나머지)을 영문 자리로.
+fn korean_command(cmd: &str) -> String {
+    let Some(start) = cmd.find(is_hangul) else {
+        return cmd.to_string();
+    };
+    // 이미 영문 이름이 앞에 있으면 (`:s/사과/귤/`) 그대로.
+    if cmd[..start].chars().any(|c| c.is_ascii_alphabetic()) {
+        return cmd.to_string();
+    }
+    let end = cmd[start..]
+        .find(|c: char| !is_hangul(c))
+        .map_or(cmd.len(), |i| start + i);
+    let name = dubeolsik_to_qwerty(&cmd[start..end]);
+    let rest = &cmd[end..];
+    let pattern_command = matches!(name.as_str(), "s" | "su" | "substitute")
+        && rest.starts_with(|c: char| !c.is_alphanumeric() && !c.is_whitespace());
+    let rest = if pattern_command {
+        rest.to_string()
+    } else {
+        dubeolsik_to_qwerty(rest)
+    };
+    format!("{}{name}{rest}", &cmd[..start])
+}
+
 fn is_hangul(c: char) -> bool {
     matches!(c, '\u{3131}'..='\u{318E}' | '\u{AC00}'..='\u{D7A3}')
 }
@@ -2470,7 +2864,8 @@ fn find_in_line(
     let r = content(buf, line);
     let t = buf.slice(r.clone());
     let cells = text::cells(&t);
-    let i = text::cell_index(&cells, from - r.start);
+    // 줄 끝(여러 커서일 때 생긴다)이면 마지막 글자에서 찾는다.
+    let i = text::cell_index(&cells, from.min(r.end) - r.start).min(cells.len().saturating_sub(1));
     let mut found = 0;
     if f.forward {
         let skip = if f.till && repeat { 2 } else { 1 };
@@ -2499,21 +2894,6 @@ fn find_in_line(
         }
     }
     None
-}
-
-fn is_whole_word(buf: &crate::text::Buffer, m: &Range<usize>) -> bool {
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    let before = if m.start == 0 {
-        None
-    } else {
-        let a = clamp_boundary(buf, m.start.saturating_sub(4));
-        buf.slice(a..m.start).chars().next_back()
-    };
-    let after = {
-        let end = clamp_boundary(buf, (m.end + 4).min(buf.len()));
-        buf.slice(m.end..end.max(m.end)).chars().next()
-    };
-    !before.is_some_and(word) && !after.is_some_and(word)
 }
 
 fn toggle_case(t: &str) -> String {

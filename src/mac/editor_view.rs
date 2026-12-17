@@ -690,13 +690,9 @@ impl EditorView {
     /// 선택이 일치하면 바꾸고 다음 일치를 선택한다. (바꿨는지, 다음을 찾았는지)
     pub fn replace_next(&self, searcher: &Searcher, replacement: &str) -> (bool, bool) {
         self.commit_marked_text();
-        let mut replaced = false;
-        self.change(true, |e| replaced = e.replace_next(searcher, replacement));
-        let found = {
-            let editor = self.ivars().editor.borrow();
-            editor.has_selection() && searcher.is_match(&editor.selected_text())
-        };
-        (replaced, found)
+        let mut result = (false, false);
+        self.change(true, |e| result = e.replace_next(searcher, replacement));
+        result
     }
 
     /// 모든 일치를 바꾼다. 바꾼 개수.
@@ -704,7 +700,7 @@ impl EditorView {
         self.commit_marked_text();
         let mut count = 0;
         self.change(true, |e| count = e.replace_all(searcher, replacement));
-        if count > 0 && replacement.len() > searcher.needle_len() {
+        if count > 0 && searcher.may_grow(replacement) {
             // 커서 줄이 아닌 줄도 길어졌을 수 있으니 가로 폭을 다시 잰다.
             let iv = self.ivars();
             let longest = iv

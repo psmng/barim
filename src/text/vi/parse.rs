@@ -178,6 +178,8 @@ pub enum Action {
     Visual(VisualKind),
     /// gv
     Reselect,
+    /// & : 마지막 :s를 이 줄에 다시
+    RepeatSubstitute,
     /// : / ?
     CommandLine(char),
     /// m{c}
@@ -565,6 +567,7 @@ pub fn parse(keys: &[Key], visual: bool) -> Parse {
         Key::Char('s') => Some(Action::Substitute),
         Key::Char('S') => Some(Action::SubstituteLine),
         Key::Char('~') => Some(Action::ToggleCaseChar),
+        Key::Char('&') => Some(Action::RepeatSubstitute),
         Key::Char('J') => Some(Action::Join(true)),
         Key::Char('p') => Some(Action::Put(false)),
         Key::Char('P') => Some(Action::Put(true)),

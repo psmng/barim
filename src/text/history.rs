@@ -117,12 +117,110 @@ impl Replacement {
     }
 }
 
+/// 일치마다 다른 글로 바꾼 묶음 (정규식 모두 바꾸기, vi `:s`). 바꾼 곳이 백만 개여도
+/// 글자열 하나씩 따로 두지 않고 이어 붙여 둔다. 위치는 바꾸기 전 문서 기준, 앞에서 뒤로
+/// 겹치지 않는다. 찾을 때는 지운 글자 없이 만들고, 적용할 때 [`Spans::push_deleted`]로 채운다.
+#[derive(Debug, Default)]
+pub struct Spans {
+    starts: Vec<usize>,
+    /// 지울 구간의 끝.
+    ends: Vec<usize>,
+    inserted: String,
+    /// `inserted` 안에서 각 글의 끝.
+    ins_ends: Vec<usize>,
+    deleted: String,
+    del_ends: Vec<usize>,
+}
+
+impl Spans {
+    pub fn push(&mut self, range: Range<usize>, inserted: &str) {
+        debug_assert!(self.ends.last().is_none_or(|&e| e <= range.start));
+        self.starts.push(range.start);
+        self.ends.push(range.end);
+        self.inserted.push_str(inserted);
+        self.ins_ends.push(self.inserted.len());
+    }
+
+    pub fn len(&self) -> usize {
+        self.starts.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.starts.is_empty()
+    }
+
+    pub fn range(&self, i: usize) -> Range<usize> {
+        self.starts[i]..self.ends[i]
+    }
+
+    pub fn inserted(&self, i: usize) -> &str {
+        let from = if i == 0 { 0 } else { self.ins_ends[i - 1] };
+        &self.inserted[from..self.ins_ends[i]]
+    }
+
+    fn deleted(&self, i: usize) -> &str {
+        let from = if i == 0 { 0 } else { self.del_ends[i - 1] };
+        &self.deleted[from..self.del_ends[i]]
+    }
+
+    /// `keep(i, 구간)`이 true인 것만 남긴 새 묶음.
+    pub fn filter(&self, mut keep: impl FnMut(usize, Range<usize>) -> bool) -> Spans {
+        let mut out = Spans::default();
+        for i in 0..self.len() {
+            if keep(i, self.range(i)) {
+                out.push(self.range(i), self.inserted(i));
+            }
+        }
+        out
+    }
+
+    /// 바꾸기 전에 지울 글자를 차례로 채운다.
+    pub fn push_deleted(&mut self, text: &str) {
+        self.deleted.push_str(text);
+        self.del_ends.push(self.deleted.len());
+    }
+
+    /// 다시 실행: 바꾸기 전 문서 기준 (구간, 넣을 글자).
+    pub fn forward(&self) -> Vec<(Range<usize>, &str)> {
+        (0..self.len())
+            .map(|i| (self.range(i), self.inserted(i)))
+            .collect()
+    }
+
+    /// 실행 취소: 바꾼 뒤 문서 기준 (구간, 되돌릴 글자).
+    pub fn backward(&self) -> Vec<(Range<usize>, &str)> {
+        let mut grown = 0isize;
+        (0..self.len())
+            .map(|i| {
+                let start = (self.starts[i] as isize + grown) as usize;
+                let ins = self.inserted(i).len();
+                grown += ins as isize - (self.ends[i] - self.starts[i]) as isize;
+                (start..start + ins, self.deleted(i))
+            })
+            .collect()
+    }
+
+    fn shrink(&mut self) {
+        for v in [
+            &mut self.starts,
+            &mut self.ends,
+            &mut self.ins_ends,
+            &mut self.del_ends,
+        ] {
+            v.shrink_to_fit();
+        }
+        self.inserted.shrink_to_fit();
+        self.deleted.shrink_to_fit();
+    }
+}
+
 /// 한 단계에서 바뀐 내용.
 #[derive(Debug)]
 pub enum Change {
     /// 한꺼번에 적용한 편집 묶음 (타이핑 등). 고치기 전 문서 기준, 앞에서 뒤 순서.
     Edits(Vec<Edit>),
     Replace(Replacement),
+    Spans(Spans),
     /// 여러 단계를 하나로 묶은 것 (vi 명령 하나 등). 앞에서 뒤 순서로 적용한다.
     Group(Vec<Change>),
 }
@@ -211,6 +309,24 @@ impl History {
             kind: Kind::Other,
             sealed: true,
             change: Change::Replace(replacement),
+            before,
+            after,
+        });
+    }
+
+    /// 일치마다 다른 글로 바꾼 묶음을 한 단계로 남긴다 (이어 붙이지 않는다).
+    pub fn record_spans(&mut self, mut spans: Spans, before: Cursors, after: Cursors) {
+        if spans.is_empty() {
+            return;
+        }
+        spans.shrink();
+        self.redo.clear();
+        self.next_id += 1;
+        self.undo.push(Step {
+            id: self.next_id,
+            kind: Kind::Other,
+            sealed: true,
+            change: Change::Spans(spans),
             before,
             after,
         });

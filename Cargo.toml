@@ -6,6 +6,10 @@ description = "A super lightweight text editor for macOS"
 license = "MIT"
 publish = false
 
+[dependencies]
+# 정규식 찾기. 선형 시간이고 작다 (regex는 유니코드 표 때문에 크기가 몇 배).
+regex-lite = "0.1"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
