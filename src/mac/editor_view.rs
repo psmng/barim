@@ -915,7 +915,10 @@ impl EditorView {
             "줄 번호 (1–{count}). “줄:칸”으로 칸도 정할 수 있습니다."
         )));
         alert.addButtonWithTitle(ns_string!("이동"));
-        alert.addButtonWithTitle(ns_string!("취소"));
+        // 영어 "Cancel"이 아니면 AppKit이 Esc를 붙여 주지 않는다.
+        alert
+            .addButtonWithTitle(ns_string!("취소"))
+            .setKeyEquivalent(ns_string!("\u{1b}"));
         let field =
             NSTextField::textFieldWithString(&NSString::from_str(&current.to_string()), mtm);
         field.setFrame(NSRect::new(
