@@ -11,6 +11,12 @@ pub struct Translated {
     pub regex: String,
     pub case_sensitive: Option<bool>,
     pub has_upper: bool,
+    /// 맨 앞 `\<` / 맨 뒤 `\>`: regex-lite의 `\b`는 영문만 알아서, 한글 낱말도 맞게
+    /// 찾은 뒤에 따로 본다 (가운데의 `\<` `\>`는 `\b`로 바꾼다).
+    pub word_start: bool,
+    pub word_end: bool,
+    /// 특수 글자가 없으면 그 글자 그대로 (빠른 그대로 찾기를 쓸 수 있다).
+    pub literal: Option<String>,
 }
 
 pub fn translate(pattern: &str) -> Translated {
@@ -20,12 +26,19 @@ pub fn translate(pattern: &str) -> Translated {
     let mut very_magic = false;
     // `\{` 다음의 `}` (또는 `\}`)는 반복 횟수를 닫는다.
     let mut in_count = false;
+    let mut word_start = false;
+    let mut word_end = false;
+    // 글자 그대로인 동안 모은 글. 특수한 것이 하나라도 나오면 None.
+    let mut literal = Some(String::new());
     let mut chars = pattern.chars().peekable();
     while let Some(c) = chars.next() {
+        let before = out.len();
+        let mut plain: Option<char> = None;
         match c {
             '\\' => {
                 let Some(n) = chars.next() else {
                     out.push_str("\\\\");
+                    literal = None;
                     break;
                 };
                 match n {
@@ -33,6 +46,8 @@ pub fn translate(pattern: &str) -> Translated {
                     'm' | 'M' | 'V' => very_magic = false,
                     'c' => case_sensitive = Some(false),
                     'C' => case_sensitive = Some(true),
+                    '<' if !very_magic && out.is_empty() && !word_start => word_start = true,
+                    '>' if !very_magic && only_flags_left(&mut chars.clone()) => word_end = true,
                     '<' | '>' if !very_magic => out.push_str("\\b"),
                     // magic에서 특수 글자
                     '{' if !very_magic => {
@@ -51,7 +66,14 @@ pub fn translate(pattern: &str) -> Translated {
                     }
                     // 줄바꿈은 \r\n 문서에서도 줄바꿈 하나로.
                     'n' => out.push_str("(?:\\r?\\n)"),
-                    's' | 'S' | 'd' | 'D' | 'w' | 'W' | 't' | 'r' | 'b' | 'B' => {
+                    // vim의 \s \d \w 는 영문 자리만, 부정형도 줄바꿈과는 맞지 않는다.
+                    's' => out.push_str("[ \\t]"),
+                    'S' => out.push_str("[^ \\t\\r\\n]"),
+                    'd' => out.push_str("[0-9]"),
+                    'D' => out.push_str("[^0-9\\r\\n]"),
+                    'w' => out.push_str("[0-9A-Za-z_]"),
+                    'W' => out.push_str("[^0-9A-Za-z_\\r\\n]"),
+                    't' | 'r' | 'b' | 'B' => {
                         out.push('\\');
                         out.push(n);
                     }
@@ -67,7 +89,10 @@ pub fn translate(pattern: &str) -> Translated {
                     'o' => out.push_str("[0-7]"),
                     'h' => out.push_str("[A-Za-z_]"),
                     // `\.` `\*` `\[` `\/` `\\` `\^` `\$` `\~` 등: 글자 그대로
-                    n if !n.is_ascii_alphanumeric() => push_literal(&mut out, n),
+                    n if !n.is_ascii_alphanumeric() => {
+                        push_literal(&mut out, n);
+                        plain = Some(n);
+                    }
                     // 나머지(\z, \%, \_ 등)는 그대로 넘겨 regex-lite가 알린다.
                     n => {
                         out.push('\\');
@@ -80,7 +105,8 @@ pub fn translate(pattern: &str) -> Translated {
                 let mut class = String::from("[");
                 let mut closed = false;
                 if chars.peek() == Some(&'^') {
-                    class.push('^');
+                    // vim의 [^…]는 줄바꿈과 맞지 않는다.
+                    class.push_str("^\\r\\n");
                     chars.next();
                 }
                 if chars.peek() == Some(&']') {
@@ -136,21 +162,57 @@ pub fn translate(pattern: &str) -> Translated {
                 in_count = false;
                 out.push('}');
             }
-            '(' | ')' | '|' | '+' | '?' | '{' | '}' if !very_magic => push_literal(&mut out, c),
+            '(' | ')' | '|' | '+' | '?' | '{' | '}' if !very_magic => {
+                push_literal(&mut out, c);
+                plain = Some(c);
+            }
             '=' if very_magic => out.push('?'),
             '<' | '>' if very_magic => out.push_str("\\b"),
             '~' => push_literal(&mut out, c),
             c => {
                 has_upper |= c.is_uppercase();
                 out.push(c);
+                // . * ^ $ 는 regex에서도 특수 글자.
+                if !matches!(c, '.' | '*' | '^' | '$') {
+                    plain = Some(c);
+                }
             }
         }
+        // 글자 그대로가 아닌 것을 regex에 썼으면 그대로 찾기는 못 쓴다.
+        match plain {
+            Some(c) => {
+                if let Some(l) = literal.as_mut() {
+                    l.push(c);
+                }
+            }
+            None if out.len() != before => literal = None,
+            None => {}
+        }
     }
+    let literal = literal.filter(|l| !l.is_empty() && !very_magic_used(pattern));
     Translated {
         regex: out,
         case_sensitive,
         has_upper,
+        word_start,
+        word_end,
+        literal,
     }
+}
+
+/// 남은 것이 `\c` `\C` 같은 표시뿐인지 (맨 뒤 `\>`를 알아보려고).
+fn only_flags_left(rest: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    loop {
+        match rest.next() {
+            None => return true,
+            Some('\\') if matches!(rest.next(), Some('c' | 'C')) => {}
+            Some(_) => return false,
+        }
+    }
+}
+
+fn very_magic_used(pattern: &str) -> bool {
+    pattern.contains("\\v")
 }
 
 /// vim `:s`의 바꿀 글을 regex-lite 표기로: `\1`..`\9` `\0` `&` → 그룹, `\&` → `&`,
@@ -222,13 +284,13 @@ mod tests {
         assert_eq!(t(r"a\|b"), "a|b");
         assert_eq!(t("(x)+?{2}|"), r"\(x\)\+\?\{2\}\|");
         assert_eq!(t(r"x\{2,3}"), "x{2,3}");
-        assert_eq!(t(r"\<word\>"), r"\bword\b");
+        assert_eq!(t(r"a\<word\>b"), r"a\bword\bb");
         assert_eq!(t(r"a\=b\?"), "a?b?");
-        assert_eq!(t(r"^\s*\d\+$"), r"^\s*\d+$");
+        assert_eq!(t(r"^\s*\d\+$"), r"^[ \t]*[0-9]+$");
         assert_eq!(t(r"\.\*\/\~"), r"\.\*/\~");
         assert_eq!(t(r"\a\u\l"), "[A-Za-z][A-Z][a-z]");
         assert_eq!(t(r"\v(a|b)+<x>"), r"(a|b)+\bx\b");
-        assert_eq!(t("[[]x[^]a-z]"), r"[\[]x[^\]a-z]");
+        assert_eq!(t("[[]x[^]a-z]"), r"[\[]x[^\r\n\]a-z]");
         assert_eq!(t("[[:alpha:]_]"), "[[:alpha:]_]");
         assert_eq!(t("[abc"), r"\[abc");
         assert_eq!(t("한글.*끝"), "한글.*끝");
@@ -243,6 +305,24 @@ mod tests {
         );
         let x = translate(r"\Sfoo\C");
         assert_eq!((x.case_sensitive, x.has_upper), (Some(true), false));
+    }
+
+    #[test]
+    fn literal_and_word_edges() {
+        let x = translate(r"\<사과\>");
+        assert_eq!(
+            (x.regex.as_str(), x.word_start, x.word_end),
+            ("사과", true, true)
+        );
+        assert_eq!(x.literal.as_deref(), Some("사과"));
+        let x = translate(r"\<a\>\c");
+        assert!(x.word_start && x.word_end);
+        assert_eq!(translate(r"a\.b(c)").literal.as_deref(), Some("a.b(c)"));
+        for special in [
+            "a.b", "a*", "^a", "a$", r"a\+", "[a]", "a~", r"\vab", r"a\sb",
+        ] {
+            assert_eq!(translate(special).literal, None, "{special}");
+        }
     }
 
     #[test]

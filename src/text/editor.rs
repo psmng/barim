@@ -10,7 +10,7 @@
 use std::ops::Range;
 
 use super::Buffer;
-use super::history::{self, Change, Cursors, Edit, History, Kind, Replacement};
+use super::history::{self, Change, Cursors, Edit, History, Kind, Replacement, Spans};
 use super::layout::{byte_at_position, clusters, is_extending, position_at};
 use super::search::Searcher;
 
@@ -207,6 +207,8 @@ impl Editor {
             Change::Replace(r) => {
                 self.buffer.replace_many(&r.backward());
             }
+            Change::Spans(r) if forward => self.apply_to_buffer(&r.forward()),
+            Change::Spans(r) => self.apply_to_buffer(&r.backward()),
             Change::Group(changes) if forward => {
                 for c in changes {
                     self.apply_change(c, true);
@@ -981,7 +983,7 @@ impl Editor {
         count
     }
 
-    /// `range` 안의 일치를 일치마다 다른 글로 바꾼다 (정규식, vi `:s`).
+    /// `range` 안의 일치를 일치마다 다른 글로 바꾼다 (정규식).
     /// 실행 취소 한 번. 커서는 첫 바꾼 곳으로. 바꾼 개수.
     pub fn replace_each(
         &mut self,
@@ -989,39 +991,47 @@ impl Editor {
         range: Range<usize>,
         replacement: &str,
     ) -> usize {
-        let plan = searcher.replacements(&self.buffer, range, replacement);
+        let plan = searcher.replacements(&self.buffer, range.clone(), range.end, replacement, true);
         self.apply_replacements(plan)
     }
 
-    /// (구간, 넣을 글) 목록을 한꺼번에 바꾸고 한 단계로 기록한다. 구간은 앞에서 뒤로
-    /// 겹치지 않아야 한다. 커서는 첫 구간 자리로. 바꾼 개수.
-    pub fn apply_replacements(&mut self, plan: Vec<(Range<usize>, String)>) -> usize {
-        let plan: Vec<(Range<usize>, String)> = plan
-            .into_iter()
-            .map(|(r, t)| (r, normalize_newlines(&t, self.newline)))
-            .filter(|(r, t)| !(r.is_empty() && t.is_empty()))
-            .collect();
-        if plan.is_empty() {
+    /// 바꿀 묶음을 한꺼번에 적용하고 한 단계로 기록한다. 넣는 글의 줄바꿈은 이 문서
+    /// 방식으로 바꾼다. 커서는 첫 구간 자리로. 바꾼 개수.
+    pub fn apply_replacements(&mut self, plan: Spans) -> usize {
+        let needs_newlines = (0..plan.len()).any(|i| {
+            plan.inserted(i).contains('\r')
+                || (self.newline != "\n" && plan.inserted(i).contains('\n'))
+        });
+        let mut spans = if needs_newlines {
+            let mut out = Spans::default();
+            for i in 0..plan.len() {
+                out.push(
+                    plan.range(i),
+                    &normalize_newlines(plan.inserted(i), self.newline),
+                );
+            }
+            out
+        } else {
+            plan
+        };
+        let spans_kept = spans.filter(|i, r| !(r.is_empty() && spans.inserted(i).is_empty()));
+        spans = spans_kept;
+        if spans.is_empty() {
             return 0;
         }
         let before = self.cursors();
-        let record: Vec<Edit> = plan
-            .iter()
-            .map(|(r, t)| Edit {
-                offset: r.start,
-                deleted: self.buffer.slice(r.clone()),
-                inserted: t.clone(),
-            })
-            .collect();
-        let batch: Vec<(Range<usize>, &str)> =
-            plan.iter().map(|(r, t)| (r.clone(), t.as_str())).collect();
-        self.apply_to_buffer(&batch);
-        let first = plan[0].0.start;
+        for i in 0..spans.len() {
+            let deleted = self.buffer.slice(spans.range(i));
+            spans.push_deleted(&deleted);
+        }
+        self.apply_to_buffer(&spans.forward());
+        let first = spans.range(0).start;
+        let count = spans.len();
         self.sels = vec![Selection::cursor(first)];
         self.primary = 0;
         let after = self.cursors();
-        self.history.record(record, Kind::Other, before, after);
-        plan.len()
+        self.history.record_spans(spans, before, after);
+        count
     }
 
     /// 이 문서의 줄바꿈 방식("\n" 또는 "\r\n")으로 줄을 바꾼다.

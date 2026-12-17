@@ -14,6 +14,7 @@
 use std::ops::Range;
 
 use super::Buffer;
+use super::history::Spans;
 
 /// 찾기. 그대로 찾기(KMP)와 정규식 두 가지.
 pub struct Searcher {
@@ -231,31 +232,43 @@ impl Searcher {
         }
     }
 
-    /// `range` 안의 일치마다 (구간, 바꿀 글). 정규식이면 `$1` `${이름}` `$0`을
-    /// 펼치고, `\n` `\t` `\\`도 바꾼다. 그대로 찾기면 `replacement` 그대로.
+    /// 일치마다 (구간, 바꿀 글): 시작이 `starts` 안(끝 포함)이고 끝이 `end_limit`을
+    /// 넘지 않는 것. 정규식이면 `$1` `${이름}` `$0`을 펼치고, `unescape`면 `\n` `\t` `\\`도
+    /// 글자로 바꾼다. 그대로 찾기면 `replacement` 그대로.
     pub fn replacements(
         &self,
         buffer: &Buffer,
-        range: Range<usize>,
+        starts: Range<usize>,
+        end_limit: usize,
         replacement: &str,
-    ) -> Vec<(Range<usize>, String)> {
-        let mut out = Vec::new();
+        unescape_text: bool,
+    ) -> Spans {
+        let mut out = Spans::default();
         match &self.regex {
             Some(re) => {
-                let template = unescape(replacement);
+                let template = if unescape_text {
+                    unescape(replacement)
+                } else {
+                    replacement.to_string()
+                };
+                let mut expanded = String::new();
                 regex_scan(
                     re,
                     buffer,
-                    range.start..range.end + 1,
-                    range.end,
+                    starts.start..starts.end + 1,
+                    end_limit,
                     |text, m, base| {
-                        out.push((m.clone(), expand(re, text, m.start - base, &template)));
+                        expanded.clear();
+                        if let Some(caps) = re.captures_at(text, m.start - base) {
+                            caps.expand(&template, &mut expanded);
+                        }
+                        out.push(m, &expanded);
                         true
                     },
                 );
             }
-            None => self.scan(buffer, range, |m| {
-                out.push((m, replacement.to_string()));
+            None => self.scan(buffer, starts.start..end_limit, |m| {
+                out.push(m, replacement);
                 true
             }),
         }
@@ -371,7 +384,12 @@ fn regex_scan(
     // 앞 일치의 끝 (겹치지 않게, 빈 일치가 바로 뒤에 붙지 않게).
     let mut last_end: Option<usize> = None;
     while start < stop {
-        let block_end = (start + BLOCK).min(stop);
+        // 덩어리 끝은 글자 경계에 맞춘다 (한글 글자 가운데서 다음 덩어리를 시작하지 않게).
+        let block_end = if start + BLOCK >= stop {
+            stop
+        } else {
+            next_boundary_at_or_after(buffer, start + BLOCK).min(stop)
+        };
         // 앞뒤 글자: 앞은 줄 처음이나 CONTEXT까지, 뒤는 줄 끝(줄바꿈 포함)이나 CONTEXT까지.
         let line_start = buffer.line_start(buffer.line_of_offset(start));
         let base = prev_boundary(buffer, start.saturating_sub(CONTEXT).max(line_start));
@@ -615,12 +633,18 @@ mod tests {
     fn regex_replacements_expand_groups() {
         let buffer = Buffer::from_bytes("이름: 홍길동, 나이: 30\nkey=value".as_bytes().to_vec());
         let s = rx(r"(\w+)=(\w+)");
-        let plan = s.replacements(&buffer, 0..buffer.len(), r"$2=$1\t\\$0\n");
+        let plan = s.replacements(
+            &buffer,
+            0..buffer.len(),
+            buffer.len(),
+            r"$2=$1\t\\$0\n",
+            true,
+        );
         assert_eq!(plan.len(), 1);
-        assert_eq!(plan[0].1, "value=key\t\\key=value\n");
+        assert_eq!(plan.inserted(0), "value=key\t\\key=value\n");
         let s = rx(r"(?<n>\d+)");
-        let plan = s.replacements(&buffer, 0..buffer.len(), "[${n}]");
-        assert_eq!(plan[0].1, "[30]");
+        let plan = s.replacements(&buffer, 0..buffer.len(), buffer.len(), "[${n}]", true);
+        assert_eq!(plan.inserted(0), "[30]");
         // 선택이 바로 일치일 때만
         let at = buffer.text().find("key").unwrap();
         let s = rx(r"(\w+)=(\w+)");
@@ -701,6 +725,22 @@ mod tests {
                     .collect();
                 assert_eq!(rx(p).find_all(&buffer), want, "text {t:?} pattern {p:?}");
             }
+        }
+    }
+
+    #[test]
+    fn regex_blocks_end_on_char_boundaries() {
+        // 1 MB 덩어리 끝이 한글 글자 가운데에 걸려도 (빈 일치도) 멈추지 않고 다 찾는다
+        let line = "한글 문서 가나다 x\n";
+        let text = line.repeat(60_000);
+        let buffer = Buffer::from_bytes(text.clone().into_bytes());
+        for p in ["x*", r"\s*", "x"] {
+            let re = regex_lite::RegexBuilder::new(p)
+                .multi_line(true)
+                .build()
+                .unwrap();
+            let want: Vec<Range<usize>> = re.find_iter(&text).map(|m| m.range()).collect();
+            assert_eq!(rx(p).find_all(&buffer), want, "{p}");
         }
     }
 }

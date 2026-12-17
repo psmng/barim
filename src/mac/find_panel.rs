@@ -85,7 +85,7 @@ define_class!(
 
 /// 패널 내용 크기와 배치 (포인트, 왼쪽 아래가 원점).
 const WIDTH: f64 = 470.0;
-const HEIGHT: f64 = 150.0;
+const HEIGHT: f64 = 176.0;
 const MARGIN: f64 = 14.0;
 const LABEL_W: f64 = 56.0;
 const BUTTON_W: f64 = 120.0;
@@ -145,7 +145,13 @@ impl FindPanel {
             "예: \\d+  ^\\s*$  (\\w+)=(\\w+)\n바꾸기에서 $1 $2, 줄바꿈 \\n, 탭 \\t"
         )));
         let status = NSTextField::labelWithString(ns_string!(""), mtm);
-        status.setFrame(frame(field_x, row(3.0) + 3.0, field_w, ROW_H - 6.0));
+        // 상태 줄은 맨 아래 한 줄 전체 (정규식 오류 글이 길어도 잘리지 않게).
+        status.setFrame(frame(
+            MARGIN,
+            row(4.0) + 3.0,
+            WIDTH - 2.0 * MARGIN,
+            ROW_H - 6.0,
+        ));
 
         let content = panel.contentView().expect("패널에는 내용 뷰가 있다");
         for view in [&*find_label, &*replace_label] {
@@ -256,9 +262,11 @@ impl FindPanel {
     }
 
     fn set_status(&self, message: &str) {
-        self.ivars()
-            .status
-            .setStringValue(&NSString::from_str(message));
+        let status = &self.ivars().status;
+        let text = NSString::from_str(message);
+        status.setStringValue(&text);
+        // 그래도 넘치면 마우스를 올려 전부 볼 수 있게.
+        status.setToolTip((!message.is_empty()).then_some(&*text));
     }
 }
 
