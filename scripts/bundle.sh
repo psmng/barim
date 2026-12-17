@@ -23,7 +23,13 @@ OUT=target/release/bundle
 APP="$OUT/$NAME.app"
 SIGN_IDENTITY=${SIGN_IDENTITY:--}
 
-# 1) 빌드
+# 1) 빌드. 바이너리에 남는 소스 경로(패닉 위치 등)에서 이 Mac의 홈 폴더(사용자 이름)를
+#    지운다: ~/.cargo → /cargo, 저장소 → /barim. 공백이 든 경로도 되게 인코딩된 형식으로 준다.
+if [ -z "${CARGO_ENCODED_RUSTFLAGS:-}" ] && [ -z "${RUSTFLAGS:-}" ]; then
+    SEP=$(printf '\037')
+    CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo${SEP}--remap-path-prefix=$(pwd)=/barim"
+    export CARGO_ENCODED_RUSTFLAGS
+fi
 if [ "${UNIVERSAL:-}" = 1 ]; then
     cargo build --release --locked --target aarch64-apple-darwin
     cargo build --release --locked --target x86_64-apple-darwin
