@@ -92,9 +92,9 @@ pub struct Recovery {
     pub text: Vec<u8>,
 }
 
-/// 이 프로세스의 `n`번 문서 복구 파일 이름.
-pub fn recovery_name(pid: u32, n: u64) -> String {
-    format!("{pid}-{n}")
+/// 실행 `owner`([`Owner::name`])의 `n`번 문서 복구 파일 이름.
+pub fn recovery_name(owner: &str, n: u64) -> String {
+    format!("{owner}-{n}")
 }
 
 /// 복구 파일을 쓴다. 쓰는 중에 꺼져도 옛 파일이 남도록 임시 파일에 쓰고 바꿔 단다.
@@ -167,9 +167,14 @@ fn parse_recovery(mut bytes: Vec<u8>) -> Option<Recovery> {
     })
 }
 
-/// 복구 폴더에서 이미 끝난 프로세스가 남긴 파일들 (이름 순). `alive(pid)`가 true면
-/// 그 프로세스가 아직 돌고 있으니 건드리지 않는다.
-pub fn orphans(dir: &Path, alive: impl Fn(u32) -> bool) -> Vec<PathBuf> {
+/// 복구 파일 `<주인>-<번호>`의 주인 이름이 될 수 있는지 (영문자·숫자만, 예전 형식의 pid 포함).
+fn is_owner_name(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// 복구 폴더에서 이미 끝난 실행이 남긴 파일들 (이름 순). `alive(주인)`이 true면
+/// 그 실행이 아직 돌고 있으니 건드리지 않는다.
+pub fn orphans(dir: &Path, alive: impl Fn(&str) -> bool) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -179,21 +184,18 @@ pub fn orphans(dir: &Path, alive: impl Fn(u32) -> bool) -> Vec<PathBuf> {
             let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
                 return false;
             };
-            let Some((pid, n)) = name.split_once('-') else {
+            let Some((owner, n)) = name.split_once('-') else {
                 return false;
             };
-            match (pid.parse::<u32>(), n.parse::<u64>()) {
-                (Ok(pid), Ok(_)) => !alive(pid),
-                _ => false,
-            }
+            is_owner_name(owner) && n.parse::<u64>().is_ok() && !alive(owner)
         })
         .collect();
     found.sort();
     found
 }
 
-/// 이미 끝난 프로세스가 쓰다 만 임시 파일들 (`<pid>-<번호>.tmp`).
-pub fn stale_temps(dir: &Path, alive: impl Fn(u32) -> bool) -> Vec<PathBuf> {
+/// 이미 끝난 실행이 쓰다 만 임시 파일들 (`<주인>-<번호>.tmp`).
+pub fn stale_temps(dir: &Path, alive: impl Fn(&str) -> bool) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -208,27 +210,102 @@ pub fn stale_temps(dir: &Path, alive: impl Fn(u32) -> bool) -> Vec<PathBuf> {
                 return false;
             };
             stem.split_once('-')
-                .and_then(|(pid, _)| pid.parse::<u32>().ok())
-                .is_some_and(|pid| !alive(pid))
+                .is_some_and(|(owner, _)| is_owner_name(owner) && !alive(owner))
         })
         .collect()
 }
 
-/// 프로세스 `pid`가 아직 있는지.
+/// 이미 끝난 실행의 잠금 파일들 (`<주인>.lock`). 그 실행의 복구 파일을 다 되살린 뒤 지운다.
+pub fn stale_locks(dir: &Path, alive: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".lock"))
+                .is_some_and(|owner| is_owner_name(owner) && !alive(owner))
+        })
+        .collect()
+}
+
 #[cfg(unix)]
-pub fn process_alive(pid: u32) -> bool {
+mod lock {
+    use std::os::raw::c_int;
     unsafe extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
+        fn flock(fd: c_int, operation: c_int) -> c_int;
     }
-    let Ok(pid) = i32::try_from(pid) else {
+    const LOCK_EX: c_int = 2;
+    const LOCK_NB: c_int = 4;
+
+    /// 잠그지 못하고 기다리지도 않는다. 잠갔으면 true.
+    pub fn try_lock(file: &std::fs::File) -> bool {
+        use std::os::fd::AsRawFd;
+        // SAFETY: 열린 파일 기술자에 잠금만 건다.
+        unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 }
+    }
+}
+
+/// 이 실행의 이름표. 복구 파일은 `<이름>-<번호>`로 남기고, 실행하는 동안
+/// `<이름>.lock`을 잠가 둔다. 프로세스가 끝나면 (갑자기 꺼져도) 운영체제가 잠금을
+/// 풀어 주므로, 잠금이 풀린 이름의 복구 파일은 주인 없는 것이다.
+///
+/// 예전에는 pid와 `kill(pid, 0)`로 알아봤지만, 샌드박스 안에서는 다른 프로세스에
+/// 신호를 보낼 수 없고, 다시 켰을 때 같은 pid가 다른 프로세스에 쓰이면 틀렸다.
+#[derive(Debug)]
+pub struct Owner {
+    name: String,
+    _lock: fs::File,
+}
+
+impl Owner {
+    /// `dir`에 새 이름으로 잠금 파일을 만들어 잠근다.
+    pub fn claim(dir: &Path) -> io::Result<Owner> {
+        private_dir(dir)?;
+        for _ in 0..8 {
+            let name = format!("{:016x}", crate::text::file::random_u64());
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let file = match options.open(dir.join(format!("{name}.lock"))) {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            };
+            #[cfg(unix)]
+            if !lock::try_lock(&file) {
+                return Err(io::Error::other("잠금 파일을 잠글 수 없음"));
+            }
+            return Ok(Owner { name, _lock: file });
+        }
+        Err(io::Error::other("잠금 파일을 만들 수 없음"))
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// 이름이 `owner`인 실행이 아직 돌고 있는지: 그 잠금 파일이 잠겨 있으면 돌고 있다.
+/// 잠금 파일이 없으면 (예전 형식이나 이미 정리된 것) 끝난 것이다.
+#[cfg(unix)]
+pub fn owner_alive(dir: &Path, owner: &str) -> bool {
+    let Ok(file) = fs::File::open(dir.join(format!("{owner}.lock"))) else {
         return false;
     };
-    // SAFETY: 신호 0은 보내지 않고 있는지만 본다.
-    if unsafe { kill(pid, 0) } == 0 {
-        return true;
-    }
-    // 권한이 없을 뿐이면 (다른 사용자의 프로세스) 있는 것이다.
-    io::Error::last_os_error().raw_os_error() == Some(1)
+    // 잠기면 아무도 쥐고 있지 않은 것. 이 파일을 닫으면 바로 풀린다.
+    !lock::try_lock(&file)
+}
+
+#[cfg(not(unix))]
+pub fn owner_alive(_dir: &Path, _owner: &str) -> bool {
+    false
 }
 
 /// 실행 인자 중 열 파일들. `-이름 값` 꼴 시스템 인자(`-AppleLanguages '(en)'`,
@@ -361,7 +438,7 @@ mod tests {
     #[test]
     fn recovery_round_trip() {
         let dir = temp_dir("recovery");
-        let file = dir.join(recovery_name(42, 3));
+        let file = dir.join(recovery_name("42", 3));
         let text = "첫 줄\n\n둘째 줄 (빈 줄 뒤)\n";
         let (a, b) = text.as_bytes().split_at(5);
         let stamp = Stamp::of(&dir).unwrap();
@@ -411,23 +488,49 @@ mod tests {
     }
 
     #[test]
-    fn orphans_skip_living_processes_and_other_files() {
+    fn orphans_skip_living_owners_and_other_files() {
         let dir = temp_dir("orphans");
-        for name in ["10-1", "10-2", "20-1", "recent", "30-x", "40-1.tmp"] {
+        for name in [
+            "10-1", "10-2", "20-1", "ab12-3", "recent", "30-x", "40-1.tmp", "a.b-1", "10-1.bad",
+        ] {
             fs::write(dir.join(name), "").unwrap();
         }
-        let got: Vec<String> = orphans(&dir, |pid| pid == 20)
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(got, ["10-1", "10-2"]);
+        let names = |list: Vec<PathBuf>| -> Vec<String> {
+            list.iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(
+            names(orphans(&dir, |owner| owner == "20")),
+            ["10-1", "10-2", "ab12-3"]
+        );
         assert!(orphans(&dir.join("없음"), |_| false).is_empty());
-        let temps: Vec<String> = stale_temps(&dir, |pid| pid == 20)
-            .iter()
-            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(temps, ["40-1.tmp"]);
-        assert!(process_alive(std::process::id()));
+        assert_eq!(
+            names(stale_temps(&dir, |owner| owner == "20")),
+            ["40-1.tmp"]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_lock_marks_running_instance() {
+        let dir = temp_dir("owner");
+        let me = Owner::claim(&dir).unwrap();
+        let other = Owner::claim(&dir).unwrap();
+        assert_ne!(me.name(), other.name());
+        assert!(owner_alive(&dir, me.name()));
+        assert!(owner_alive(&dir, other.name()));
+        // 끝난 실행: 잠금이 풀린다 (갑자기 꺼져도 운영체제가 푼다).
+        let gone = other.name().to_string();
+        drop(other);
+        assert!(!owner_alive(&dir, &gone));
+        assert!(!owner_alive(&dir, "12345"));
+        fs::write(dir.join(recovery_name(&gone, 1)), "").unwrap();
+        fs::write(dir.join(recovery_name(me.name(), 1)), "").unwrap();
+        let alive = |owner: &str| owner_alive(&dir, owner);
+        assert_eq!(orphans(&dir, alive), [dir.join(recovery_name(&gone, 1))]);
+        assert_eq!(stale_locks(&dir, alive), [dir.join(format!("{gone}.lock"))]);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -16,7 +16,7 @@ not public issues. Include steps to reproduce (file, macOS version, barim versio
 ## 설계 / Design
 
 - 네트워크를 쓰지 않는다 (코드와 의존성에 네트워크 호출 없음). / No network access: no network code in barim or its dependencies.
-- 권한(entitlements) 없이 hardened runtime으로 서명. / Signed with the hardened runtime and no entitlements.
+- App Sandbox(네트워크 권한 없음)와 hardened runtime으로 서명. 파일은 사용자가 고른 것만. / Signed with the App Sandbox (no network entitlement) and the hardened runtime; only files the user picks are accessible.
 - 앱 데이터(복구 파일, 세션, 최근 목록)는 사용자만 읽을 수 있게 저장. / App data is stored readable only by the user.
 
 확인 방법은 [README](README.md#보안과-개인정보). / See the README for how to verify.

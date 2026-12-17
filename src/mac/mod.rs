@@ -13,6 +13,7 @@ mod menu;
 mod prefs;
 mod recent_menu;
 mod restore;
+mod sandbox;
 mod status_bar;
 mod vi_mode;
 mod widths;

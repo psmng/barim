@@ -41,8 +41,10 @@ pub fn install(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
     item
 }
 
-/// 열었거나 저장한 파일을 목록 맨 앞에 넣는다.
+/// 열었거나 저장한 파일을 목록 맨 앞에 넣는다. 다음에 켰을 때도 열 수 있게
+/// 보안 범위 북마크도 남긴다 (App Sandbox).
 pub fn note(path: &Path) {
+    super::sandbox::remember(path);
     change(|r| r.add(path));
 }
 
@@ -51,8 +53,14 @@ pub fn remove(path: &Path) {
     change(|r| r.remove(path));
 }
 
+/// 목록을 비운다. 지금 열려 있는 파일 말고는 북마크도 지운다.
 pub fn clear() {
     change(Recent::clear);
+    let open: Vec<PathBuf> = super::document::all()
+        .iter()
+        .filter_map(|d| d.path())
+        .collect();
+    super::sandbox::forget_except(|p| open.iter().any(|o| o == p));
 }
 
 /// 메뉴 항목 번호(tag)에 해당하는 경로.

@@ -38,6 +38,9 @@
 	<true/>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<!-- 암호화를 쓰지 않는다 (App Store 수출 규정 질문을 건너뛴다). -->
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>NSHumanReadableCopyright</key>
 	<string>MIT License</string>
 	<!-- 텍스트 파일은 "다음으로 열기"에 나오고, 확장자를 모르는 파일도 열 수 있게
