@@ -26,9 +26,9 @@ use super::codec::CfCodec;
 use super::editor_view::EditorView;
 use super::line_numbers::LineNumberRuler;
 use super::mapper::SnapshotMapper;
-use super::recent_menu;
 use super::status_bar::{self, StatusBar};
 use super::vi_mode;
+use super::{prefs, recent_menu};
 
 /// 새 창의 기본 크기 (포인트 단위).
 const INITIAL_WIDTH: f64 = 900.0;
@@ -470,6 +470,7 @@ fn new_window(mtm: MainThreadMarker) -> (Retained<NSWindow>, Retained<EditorView
     window.setContentView(Some(&content));
     editor.set_status_bar(bar);
     editor.set_vi(vi_mode::enabled());
+    editor.set_soft_wrap(prefs::soft_wrap());
     window.makeFirstResponder(Some(&editor));
     window.center();
     (window, editor)

@@ -253,6 +253,16 @@ define_class!(
             }
         }
 
+        /// 보기 > 자동 줄바꿈 (설정에 기억)
+        #[unsafe(method(toggleSoftWrap:))]
+        fn toggle_soft_wrap(&self, _sender: Option<&AnyObject>) {
+            let on = !prefs::soft_wrap();
+            prefs::set_soft_wrap(on);
+            for doc in document::all() {
+                doc.editor().set_soft_wrap(on);
+            }
+        }
+
         /// 보기 > 탭 너비 > (tag 칸)
         #[unsafe(method(setTabWidth:))]
         fn set_tab_width(&self, sender: Option<&NSMenuItem>) {
@@ -277,6 +287,14 @@ define_class!(
             match item.action() {
                 Some(s) if s == sel!(toggleWhitespace:) => {
                     item.setState(if prefs::show_whitespace() {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                    true
+                }
+                Some(s) if s == sel!(toggleSoftWrap:) => {
+                    item.setState(if prefs::soft_wrap() {
                         NSControlStateValueOn
                     } else {
                         NSControlStateValueOff

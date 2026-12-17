@@ -100,3 +100,14 @@ pub fn show_whitespace() -> bool {
 pub fn set_show_whitespace(on: bool) {
     defaults().setBool_forKey(on, &key(WHITESPACE_KEY));
 }
+
+const SOFT_WRAP_KEY: &str = "softWrap";
+
+/// 자동 줄바꿈 (창 폭에 맞춰 긴 줄을 나눠 보임).
+pub fn soft_wrap() -> bool {
+    defaults().boolForKey(&key(SOFT_WRAP_KEY))
+}
+
+pub fn set_soft_wrap(on: bool) {
+    defaults().setBool_forKey(on, &key(SOFT_WRAP_KEY));
+}
