@@ -3,6 +3,7 @@
 mod app;
 mod codec;
 mod document;
+mod drop;
 mod editor_view;
 mod find_panel;
 mod fonts;

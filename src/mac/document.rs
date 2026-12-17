@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
 use barim::text::encoding::Encoding;
-use barim::text::file;
+use barim::text::file::{self, Stamp};
 use barim::text::highlight::Syntax;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -49,6 +49,12 @@ pub struct Ivars {
     encoding: Cell<Encoding>,
     /// 파일에 실제로 쓰여 있는 인코딩. `encoding`과 다르면 저장할 것이 있다.
     saved_encoding: Cell<Encoding>,
+    /// 마지막으로 읽거나 저장했을 때의 디스크 상태. 창이 앞으로 올 때 비교한다.
+    stamp: Cell<Option<Stamp>>,
+    /// 파일이 디스크에서 사라졌다 (저장할 것이 있는 것으로 본다).
+    missing: Cell<bool>,
+    /// 바깥 변경을 묻는 중 (경고창 때문에 창이 다시 앞으로 와도 또 묻지 않게).
+    checking: Cell<bool>,
 }
 
 define_class!(
@@ -69,6 +75,12 @@ define_class!(
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
             self.forget();
+        }
+
+        /// 창(탭)이 앞으로 오면 바깥에서 파일을 바꿨는지 본다.
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, _notification: &NSNotification) {
+            self.check_disk();
         }
     }
 
@@ -133,6 +145,9 @@ impl Document {
             path: RefCell::new(None),
             encoding: Cell::new(Encoding::Utf8),
             saved_encoding: Cell::new(Encoding::Utf8),
+            stamp: Cell::new(None),
+            missing: Cell::new(false),
+            checking: Cell::new(false),
         };
         let this: Retained<Self> = {
             let this = Self::alloc(mtm).set_ivars(ivars);
@@ -158,8 +173,13 @@ impl Document {
         self.ivars().path.borrow().clone()
     }
 
-    /// 저장하지 않은 변경이 있는지 (글 또는 저장할 인코딩).
+    /// 저장하지 않은 변경이 있는지 (글, 저장할 인코딩, 사라진 파일).
     fn is_dirty(&self) -> bool {
+        self.has_edits() || self.ivars().missing.get()
+    }
+
+    /// 이 편집기에서 고친 것이 있는지 (글 또는 저장할 인코딩).
+    fn has_edits(&self) -> bool {
         let iv = self.ivars();
         self.editor().is_modified() || iv.encoding.get() != iv.saved_encoding.get()
     }
@@ -173,6 +193,8 @@ impl Document {
 
     /// 읽은 파일을 이 문서에 넣는다. `path`는 절대 경로.
     pub fn set_loaded(&self, loaded: file::Loaded, path: PathBuf) {
+        self.ivars().stamp.set(Stamp::of(&path).ok());
+        self.ivars().missing.set(false);
         self.editor().set_buffer(loaded.buffer);
         self.editor().set_syntax(Syntax::for_path(&path));
         self.ivars().path.replace(Some(path));
@@ -252,6 +274,68 @@ impl Document {
         }
     }
 
+    /// 바깥에서 파일을 바꾸거나 지웠는지 본다. 고친 것이 없으면 조용히 다시 읽고,
+    /// 있으면 어느 쪽을 남길지 묻는다. 지워졌으면 알리고 저장할 것이 있는 것으로 둔다.
+    pub fn check_disk(&self) {
+        let iv = self.ivars();
+        let Some(path) = self.path() else {
+            return;
+        };
+        if iv.checking.get() || iv.stamp.get().is_none() {
+            return;
+        }
+        iv.checking.set(true);
+        match Stamp::of(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !iv.missing.replace(true) {
+                    self.update_title();
+                    let message = format!("“{}”이(가) 디스크에서 사라졌습니다.", self.display_name());
+                    let detail = "내용은 편집기에 남아 있습니다. 저장하면 파일을 다시 만듭니다.";
+                    alert(self.mtm(), &message, detail, &["확인"]);
+                }
+            }
+            // 읽을 권한이 없어졌거나 디스크를 뺀 경우 등: 묻지 않는다.
+            Err(_) => {}
+            Ok(now) if Some(now) == iv.stamp.get() && !iv.missing.get() => {}
+            Ok(now) => {
+                // 묻는 동안 다시 묻지 않게 먼저 지금 상태를 기억한다.
+                iv.stamp.set(Some(now));
+                iv.missing.set(false);
+                let reload = !self.has_edits() || {
+                    self.window().makeKeyAndOrderFront(None);
+                    let message =
+                        format!("“{}”이(가) 다른 프로그램에서 바뀌었습니다.", self.display_name());
+                    let detail = "다시 읽으면 이 창에서 저장하지 않은 변경 사항이 사라집니다.";
+                    let choice = alert(self.mtm(), &message, detail, &["다시 읽기", "내 것 유지"]);
+                    choice == NSAlertFirstButtonReturn
+                };
+                if reload {
+                    self.reload_from_disk(&path);
+                }
+                self.update_title();
+            }
+        }
+        iv.checking.set(false);
+    }
+
+    /// 디스크 내용으로 바꾼다 (같은 인코딩으로, 안 되면 알아내서).
+    fn reload_from_disk(&self, path: &Path) {
+        let iv = self.ivars();
+        let loaded = file::load(path, Some(iv.saved_encoding.get()), &CfCodec, &SnapshotMapper)
+            .or_else(|_| file::load(path, None, &CfCodec, &SnapshotMapper));
+        match loaded {
+            Ok(loaded) => {
+                self.editor().reload_buffer(loaded.buffer);
+                iv.encoding.set(loaded.encoding);
+                iv.saved_encoding.set(loaded.encoding);
+            }
+            Err(err) => {
+                let message = format!("“{}”을(를) 다시 읽을 수 없습니다.", self.display_name());
+                alert(self.mtm(), &message, &err.to_string(), &["확인"]);
+            }
+        }
+    }
+
     /// 저장한다. 경로가 없거나 `ask_path`면 저장 창을 띄운다. 저장했으면 true.
     pub fn save(&self, ask_path: bool) -> bool {
         let current = self.path();
@@ -284,6 +368,8 @@ impl Document {
         }
         editor.mark_saved();
         let path = std::fs::canonicalize(&path).unwrap_or(path);
+        self.ivars().stamp.set(Stamp::of(&path).ok());
+        self.ivars().missing.set(false);
         recent_menu::note(&path);
         // 다른 이름으로 저장하면 확장자가 바뀌어 언어가 달라질 수 있다.
         self.editor().set_syntax(Syntax::for_path(&path));

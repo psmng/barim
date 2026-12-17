@@ -19,12 +19,13 @@ use barim::text::vi::{self, Effect, Key, Mode as ViMode, ScrollTo, Vi};
 use barim::text::wrap::{Wrap, row_ranges};
 use barim::text::{Buffer, Editor, Motion, Selection, detect_indent};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool, Sel};
+use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSColor, NSCompositingOperation,
     NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags,
-    NSGraphicsContext, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSRectFill,
+    NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSGraphicsContext, NSMenuItem,
+    NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString, NSRectFill,
     NSRectFillUsingOperation, NSRulerView, NSTextField, NSTextInputClient, NSView,
     NSViewFrameDidChangeNotification,
 };
@@ -40,7 +41,7 @@ use objc2_core_text::{
 
 use super::fonts::{self, Metrics};
 use super::status_bar::StatusBar;
-use super::{document, prefs, vi_mode};
+use super::{document, drop, prefs, vi_mode};
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSNotification,
     NSNotificationCenter, NSObjectNSThreadPerformAdditions, NSObjectProtocol, NSPoint, NSRange,
@@ -130,6 +131,35 @@ define_class!(
 
     unsafe impl NSObjectProtocol for EditorView {}
 
+    /// 파일을 끌어다 놓으면 연다.
+    unsafe impl NSDraggingDestination for EditorView {
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            drop::operation(sender)
+        }
+
+        #[unsafe(method(draggingUpdated:))]
+        fn dragging_updated(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            drop::operation(sender)
+        }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            let accepted = drop::accept(sender);
+            if accepted {
+                // SAFETY: 이 뷰에 정의된 셀렉터. 끌기가 끝난 뒤 다음 이벤트에서 연다.
+                unsafe {
+                    self.performSelectorOnMainThread_withObject_waitUntilDone(
+                        sel!(openDropped:),
+                        None,
+                        false,
+                    )
+                };
+            }
+            accepted
+        }
+    }
+
     impl EditorView {
         /// 위에서 아래로 줄을 쌓으므로 y축을 뒤집는다.
         #[unsafe(method(isFlipped))]
@@ -157,6 +187,11 @@ define_class!(
         #[unsafe(method(updateFrameSize:))]
         fn update_frame_size_later(&self, _arg: Option<&AnyObject>) {
             self.update_frame_size();
+        }
+
+        #[unsafe(method(openDropped:))]
+        fn open_dropped(&self, _arg: Option<&AnyObject>) {
+            drop::open_pending(self.mtm());
         }
 
         /// 스크롤 뷰 폭이 바뀜: 자동 줄바꿈이면 다시 나눈다. 큰 파일은 창 크기를
@@ -646,7 +681,22 @@ impl EditorView {
         let this = Self::alloc(mtm).set_ivars(ivars);
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(100.0, 100.0));
         // SAFETY: NSView의 지정 초기화 메서드.
-        unsafe { msg_send![super(this), initWithFrame: frame] }
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        // SAFETY: AppKit이 정의한 상수를 읽기만 한다.
+        let file_url = unsafe { NSPasteboardTypeFileURL };
+        this.registerForDraggedTypes(&NSArray::from_slice(&[file_url]));
+        this
+    }
+
+    /// 디스크에서 다시 읽은 내용으로 바꾼다. 커서와 보던 자리는 될 수 있는 대로 지킨다
+    /// (실행 취소 기록은 새로 시작).
+    pub fn reload_buffer(&self, buffer: Buffer) {
+        let head = self.ivars().editor.borrow().head();
+        let top = self.top_anchor();
+        self.set_buffer(buffer);
+        self.apply_edit(false, true, |e| e.set_cursor(head, false));
+        self.restore_top(top);
+        self.refresh(false);
     }
 
     /// 보여 줄 문서를 바꾸고 뷰 크기를 문서에 맞춘다.
