@@ -269,6 +269,11 @@ impl History {
         }
     }
 
+    /// 저장한 적 없는 상태로 표시한다 (되살린 글: 실행 취소로 어디까지 가도 고친 것).
+    pub fn mark_unsaved(&mut self) {
+        self.saved = u64::MAX;
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }

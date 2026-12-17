@@ -4,7 +4,7 @@
 //! 새로 만들기·열기·최근 파일·찾기처럼 특정 문서에 매이지 않는 명령은
 //! 응답 체인 끝의 앱 델리게이트가 받는다.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -17,19 +17,27 @@ use objc2_app_kit::{
     NSApplicationTerminateReply, NSControlStateValueOff, NSControlStateValueOn, NSFont,
     NSFontManager, NSMenuItem, NSModalResponseOK, NSOpenPanel,
 };
-use objc2_foundation::{NSArray, NSNotification, NSObject, NSObjectProtocol, NSString, NSURL};
+use objc2_foundation::{
+    NSArray, NSNotification, NSObject, NSObjectProtocol, NSString, NSTimer, NSURL,
+};
 
 use super::codec::CfCodec;
 use super::document::{self, Document, alert};
 use super::find_panel::FindPanel;
 use super::mapper::SnapshotMapper;
-use super::{fonts, menu, prefs, recent_menu, vi_mode};
+use super::{fonts, menu, prefs, recent_menu, restore, vi_mode};
 
 #[derive(Default)]
 struct Ivars {
     /// 찾기 창. 시작을 가볍게 하려고 처음 찾을 때 만든다.
     find: OnceCell<Retained<FindPanel>>,
+    /// 시작을 마쳤는지. 그 전에 Finder가 연 파일은 복구·창 복원 뒤에 연다.
+    launched: Cell<bool>,
+    pending: RefCell<Vec<PathBuf>>,
 }
+
+/// 복구 파일을 새로 쓸지 보는 간격 (초).
+const AUTOSAVE_SECS: f64 = 3.0;
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -44,18 +52,43 @@ define_class!(
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
             let mtm = self.mtm();
+            // 갑자기 꺼졌던 글을 먼저 되살리고, 지난번 창을 다시 연 뒤, 이번에 열라고 한
+            // 파일을 연다.
+            let recovered = restore::recover(mtm);
+            if prefs::restore_session() {
+                restore::reopen_session(mtm);
+            }
             // `barim 파일…` 로 실행하면 그 파일들을 탭으로 연다. (-로 시작하는 건 시스템 인자)
-            let paths: Vec<PathBuf> = std::env::args_os()
+            let mut paths: Vec<PathBuf> = std::env::args_os()
                 .skip(1)
                 .filter(|a| !a.to_string_lossy().starts_with('-'))
                 .map(PathBuf::from)
                 .collect();
+            paths.append(&mut self.ivars().pending.take());
+            self.ivars().launched.set(true);
             for path in &paths {
                 open_path(self.mtm(), path);
             }
             if document::all().is_empty() {
                 Document::new(mtm).show(None);
             }
+            if recovered > 0 {
+                let message = format!("저장하지 않은 문서 {recovered}개를 되살렸습니다.");
+                let detail = "barim이 지난번에 제대로 끝나지 않았습니다. 되살린 문서는 저장하거나 닫을 때까지 남아 있습니다.";
+                alert(mtm, &message, detail, &["확인"]);
+            }
+            // 고친 문서의 복구 파일을 몇 초마다 새로 쓴다.
+            // SAFETY: 이 객체에 정의된 셀렉터. 타이머가 이 객체를 붙잡는다 (앱과 수명이 같다).
+            let timer = unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                    AUTOSAVE_SECS,
+                    self,
+                    sel!(autosaveTick:),
+                    None,
+                    true,
+                )
+            };
+            timer.setTolerance(1.0);
 
             let app = NSApplication::sharedApplication(mtm);
             #[allow(deprecated)] // activate()는 macOS 14 이상이라 하위 호환용으로 유지
@@ -74,9 +107,27 @@ define_class!(
         fn open_urls(&self, _app: &NSApplication, urls: &NSArray<NSURL>) {
             for i in 0..urls.count() {
                 if let Some(path) = urls.objectAtIndex(i).path() {
-                    open_path(self.mtm(), Path::new(&path.to_string()));
+                    let path = PathBuf::from(path.to_string());
+                    if self.ivars().launched.get() {
+                        open_path(self.mtm(), &path);
+                    } else {
+                        self.ivars().pending.borrow_mut().push(path);
+                    }
                 }
             }
+        }
+
+        /// 모든 문서를 확인하고 끝날 때: 창을 기억하고 복구 파일을 치운다.
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _notification: &NSNotification) {
+            if prefs::restore_session() {
+                restore::save_session();
+            }
+            for doc in document::all() {
+                doc.drop_recovery();
+            }
+            // 쓰던 복구 파일이 끝나야 지울 수 있다 (닫은 문서 것까지).
+            document::wait_writers(std::time::Duration::from_secs(10));
         }
 
         /// 다른 앱에서 돌아오면 앞의 문서가 바깥에서 바뀌었는지 본다
@@ -96,7 +147,10 @@ define_class!(
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
             // 수정된 문서마다 묻는다. 하나라도 취소하면 종료하지 않는다.
+            let selection = restore::selection(self.mtm());
             if document::all().iter().all(|doc| doc.confirm_discard()) {
+                // 묻느라 앞으로 꺼낸 탭이 아니라 원래 보던 탭을 기억하도록.
+                restore::reselect(selection);
                 NSApplicationTerminateReply::TerminateNow
             } else {
                 NSApplicationTerminateReply::TerminateCancel
@@ -272,6 +326,23 @@ define_class!(
             }
         }
 
+        #[unsafe(method(autosaveTick:))]
+        fn autosave_tick(&self, _timer: Option<&AnyObject>) {
+            for doc in document::all() {
+                doc.autosave();
+            }
+        }
+
+        /// 파일 > 끝낼 때 열린 파일 기억
+        #[unsafe(method(toggleRestoreSession:))]
+        fn toggle_restore_session(&self, _sender: Option<&AnyObject>) {
+            let on = !prefs::restore_session();
+            prefs::set_restore_session(on);
+            if !on {
+                restore::forget_session();
+            }
+        }
+
         /// 보기 > 탭 너비 > (tag 칸)
         #[unsafe(method(setTabWidth:))]
         fn set_tab_width(&self, sender: Option<&NSMenuItem>) {
@@ -296,6 +367,14 @@ define_class!(
             match item.action() {
                 Some(s) if s == sel!(toggleWhitespace:) => {
                     item.setState(if prefs::show_whitespace() {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                    true
+                }
+                Some(s) if s == sel!(toggleRestoreSession:) => {
+                    item.setState(if prefs::restore_session() {
                         NSControlStateValueOn
                     } else {
                         NSControlStateValueOff
@@ -384,7 +463,6 @@ impl AppDelegate {
     fn find_panel(&self) -> &FindPanel {
         self.ivars().find.get_or_init(|| FindPanel::new(self.mtm()))
     }
-
 }
 
 /// 빈 문서를 지금 창의 새 탭으로 연다.

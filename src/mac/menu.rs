@@ -51,6 +51,17 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
     ));
     file_menu.addItem(&encoding_menu(mtm, "저장할 인코딩", sel!(setSaveEncoding:)));
     file_menu.addItem(&line_ending_menu(mtm));
+    file_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    // SAFETY: 앱 델리게이트에 정의된 셀렉터.
+    let restore = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            ns_string!("끝낼 때 열린 파일 기억"),
+            Some(sel!(toggleRestoreSession:)),
+            ns_string!(""),
+        )
+    };
+    file_menu.addItem(&restore);
 
     let edit_menu = add_submenu(
         &bar,

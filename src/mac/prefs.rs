@@ -3,6 +3,7 @@
 use objc2_foundation::{NSString, NSUserDefaults};
 
 const AUTO_INDENT_KEY: &str = "autoIndent";
+const RESTORE_SESSION_KEY: &str = "restoreSession";
 const FONT_NAME_KEY: &str = "fontName";
 const FONT_SIZE_KEY: &str = "fontSize";
 const TAB_WIDTH_KEY: &str = "tabWidth";
@@ -24,6 +25,16 @@ fn integer(k: &str) -> Option<isize> {
 }
 
 /// 줄을 바꿀 때 윗줄 들여쓰기를 따를지. 처음에는 켜져 있다.
+/// 끝낼 때 열린 파일을 기억했다가 다시 켤 때 연다 (기본 켬).
+pub fn restore_session() -> bool {
+    let d = defaults();
+    d.objectForKey(&key(RESTORE_SESSION_KEY)).is_none() || d.boolForKey(&key(RESTORE_SESSION_KEY))
+}
+
+pub fn set_restore_session(on: bool) {
+    defaults().setBool_forKey(on, &key(RESTORE_SESSION_KEY));
+}
+
 pub fn auto_indent() -> bool {
     let d = defaults();
     d.objectForKey(&key(AUTO_INDENT_KEY)).is_none() || d.boolForKey(&key(AUTO_INDENT_KEY))
