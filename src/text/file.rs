@@ -299,9 +299,14 @@ pub fn save_with(
         }
         drop(file);
         match aside_dir {
-            Some(_) => aside.replace(&tmp, &target),
-            None => fs::rename(&tmp, &target),
+            Some(_) => aside.replace(&tmp, &target)?,
+            None => fs::rename(&tmp, &target)?,
         }
+        #[cfg(unix)]
+        if let Some(meta) = &original {
+            restore_group_and_mode(&target, meta);
+        }
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -361,6 +366,26 @@ fn temp_token(attempt: u32) -> u64 {
     h.write_u32(attempt);
     h.write_u64(COUNT.fetch_add(1, Ordering::Relaxed));
     h.finish()
+}
+
+/// 바꿔 단 파일의 그룹과 권한을 원래대로. 새 파일은 내 기본 그룹(또는 폴더의 그룹)으로
+/// 만들어지므로, 공유 폴더의 파일이면 그룹이 바뀐다 (macOS의 교체 API는 그때 그룹 권한도
+/// 줄인다). 그룹을 되돌릴 수 없으면 (내가 그 그룹이 아니면) 권한도 넓히지 않고 둔다:
+/// 다른 그룹에 원래 그룹의 권한을 주게 되므로.
+#[cfg(unix)]
+fn restore_group_and_mode(target: &Path, original: &fs::Metadata) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(now) = fs::metadata(target) else {
+        return;
+    };
+    if now.gid() != original.gid()
+        && std::os::unix::fs::chown(target, None, Some(original.gid())).is_err()
+    {
+        return;
+    }
+    if now.permissions().mode() != original.permissions().mode() {
+        let _ = fs::set_permissions(target, original.permissions());
+    }
 }
 
 fn resolve_symlink(path: &Path) -> PathBuf {

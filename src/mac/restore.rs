@@ -45,6 +45,28 @@ thread_local! {
     static OWNER: std::cell::OnceCell<Option<session::Owner>> = const { std::cell::OnceCell::new() };
 }
 
+/// 정상으로 끝날 때 이 실행의 잠금 파일을 지운다. 남은 복구 파일이 있으면 (지우지 못한
+/// 것) 다음 실행이 주인 없는 것으로 알아보도록 그대로 둔다 (잠금은 프로세스가 끝나면 풀린다).
+pub fn release_owner() {
+    let Some(dir) = recovery_dir() else {
+        return;
+    };
+    OWNER.with(|o| {
+        let Some(Some(owner)) = o.get() else {
+            return;
+        };
+        let prefix = format!("{}-", owner.name());
+        let left = std::fs::read_dir(&dir).is_ok_and(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        });
+        if !left {
+            let _ = std::fs::remove_file(dir.join(format!("{}.lock", owner.name())));
+        }
+    });
+}
+
 /// 이 실행의 문서 `id`의 복구 파일.
 pub fn recovery_file(id: u64) -> Option<PathBuf> {
     let dir = recovery_dir()?;

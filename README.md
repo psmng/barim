@@ -35,6 +35,8 @@ codesign -d --entitlements - barim.app                                          
 - 저장은 매번 다른 이름의 임시 파일을 새로 만들어(이미 있으면 따라가지 않음) 다 쓴 뒤 바꿔 단다.
   덮어쓰는 파일의 내용은 다 쓸 때까지 나만 읽을 수 있다.
 - FIFO나 장치 파일은 열지 않는다. 앱은 hardened runtime과 App Sandbox로 서명된다.
+  샌드박스 앱이 저장한 파일에는 macOS가 격리 표시(`com.apple.quarantine`)를 붙인다
+  (터미널에서 셸 스크립트를 실행하는 데는 지장이 없다).
 - 개인정보 매니페스트(`PrivacyInfo.xcprivacy`)에 추적 없음, 수집하는 데이터 없음을 적어 둔다.
 - 릴리스 zip에는 SHA-256과 GitHub 빌드 출처 증명이 붙는다:
   `shasum -a 256 -c barim-버전.zip.sha256`, `gh attestation verify barim-버전.zip --repo psmng/barim`.

@@ -130,6 +130,7 @@ define_class!(
             }
             // 쓰던 복구 파일이 끝나야 지울 수 있다 (닫은 문서 것까지).
             document::wait_writers(std::time::Duration::from_secs(10));
+            restore::release_owner();
         }
 
         /// 다른 앱에서 돌아오면 앞의 문서가 바깥에서 바뀌었는지 본다
@@ -511,7 +512,16 @@ pub fn open_path(mtm: MainThreadMarker, path: &Path) {
                 "Couldn’t open “{}”.",
                 path.display()
             );
-            alert(mtm, &message, &err.to_string(), &[barim::tr!("확인", "OK")]);
+            let detail = if err.kind() == std::io::ErrorKind::PermissionDenied {
+                barim::tr!(
+                    "이 파일을 읽을 권한이 없습니다. 열기 창(⌘O)이나 Finder, 창에 끌어다 놓기로 열어 주세요. 터미널에서는 open -a barim 파일 을 쓰세요.",
+                    "barim doesn’t have permission to read this file. Open it with File > Open (⌘O), from the Finder, or by dragging it onto a window. In Terminal, use open -a barim file."
+                )
+                .to_string()
+            } else {
+                err.to_string()
+            };
+            alert(mtm, &message, &detail, &[barim::tr!("확인", "OK")]);
             return;
         }
     };
