@@ -388,14 +388,18 @@ impl Document {
         if now == known {
             return BeforeWrite::Write;
         }
+        // 파일이 (다시) 있으니 사라졌던 표시는 끈다.
+        iv.missing.set(false);
         let reloaded = |doc: &Self| {
             iv.stamp.set(Some(now));
-            if doc.reload_from_disk(path) {
+            let result = if doc.reload_from_disk(path) {
                 BeforeWrite::Reloaded
             } else {
                 iv.stamp.set(Some(known));
                 BeforeWrite::Cancel
-            }
+            };
+            doc.update_title();
+            result
         };
         if !self.is_dirty() {
             return reloaded(self);
@@ -412,9 +416,7 @@ impl Document {
             self.update_title();
             BeforeWrite::Cancel
         } else {
-            let result = reloaded(self);
-            self.update_title();
-            result
+            reloaded(self)
         }
     }
 
@@ -482,8 +484,17 @@ impl Document {
         if !self.is_dirty() {
             return true;
         }
-        // 어느 문서를 묻는지 보이게 그 탭을 앞으로.
+        // 어느 문서를 묻는지 보이게 그 탭을 앞으로. 묻는 동안 창이 다시 key가 되어도
+        // 바깥 변경을 따로 묻지 않는다.
         self.window().makeKeyAndOrderFront(None);
+        let iv = self.ivars();
+        let was_checking = iv.checking.replace(true);
+        let keep = self.ask_discard();
+        iv.checking.set(was_checking);
+        keep
+    }
+
+    fn ask_discard(&self) -> bool {
         let message = format!("“{}”의 변경 사항을 저장할까요?", self.display_name());
         let detail = "저장하지 않으면 변경 사항이 사라집니다.";
         let choice = alert(
@@ -588,7 +599,11 @@ pub fn alert(mtm: MainThreadMarker, message: &str, detail: &str, buttons: &[&str
     alert.setMessageText(&NSString::from_str(message));
     alert.setInformativeText(&NSString::from_str(detail));
     for title in buttons {
-        alert.addButtonWithTitle(&NSString::from_str(title));
+        let button = alert.addButtonWithTitle(&NSString::from_str(title));
+        // 영어 "Cancel"이 아니면 AppKit이 Esc를 붙여 주지 않는다.
+        if *title == "취소" {
+            button.setKeyEquivalent(ns_string!("\u{1b}"));
+        }
     }
     alert.runModal()
 }
