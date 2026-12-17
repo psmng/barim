@@ -7,7 +7,7 @@ use barim::session::{self, TabState, WindowState};
 use barim::text::file;
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message};
-use objc2_app_kit::{NSScreen, NSWindow, NSWindowTabbingMode};
+use objc2_app_kit::{NSApplication, NSScreen, NSWindow, NSWindowTabbingMode};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 use super::codec::CfCodec;
@@ -94,7 +94,8 @@ pub fn save_session() {
             let (caret, top) = doc.editor().view_state();
             tabs.push(TabState { path, caret, top });
         }
-        let f = window.frame();
+        // 뒤에 있는 탭의 창은 예전 크기를 갖고 있으므로 보이는 탭의 크기를 남긴다.
+        let f = selected_window.as_deref().unwrap_or(window).frame();
         windows.push(WindowState {
             frame: [f.origin.x, f.origin.y, f.size.width, f.size.height].map(|v| v.round() as i64),
             tabs,
@@ -120,7 +121,9 @@ pub fn selection(mtm: MainThreadMarker) -> (Vec<Retained<NSWindow>>, Option<Reta
             selected.push(w);
         }
     }
-    let key = document::current(mtm).map(|d| d.window().retain());
+    // 주 창이 없으면 (화면 잠김, 다른 앱 사용 중) 아무것도 앞으로 내지 않는다.
+    // document::current는 그때 마지막 문서를 고르므로 쓰지 않는다.
+    let key = NSApplication::sharedApplication(mtm).mainWindow();
     (selected, key)
 }
 
