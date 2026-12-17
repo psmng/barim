@@ -14,7 +14,7 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
     let bar = NSMenu::new(mtm);
 
     // 앱 메뉴 (제목은 macOS가 프로세스 이름으로 채운다)
-    add_submenu(
+    let app_menu = add_submenu(
         &bar,
         mtm,
         ns_string!(""),
@@ -26,6 +26,11 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
             )),
             None,
             Some((barim::tr!("barim 가리기", "Hide barim"), sel!(hide:), "h")),
+            Some((
+                barim::tr!("기타 가리기", "Hide Others"),
+                sel!(hideOtherApplications:),
+                "h",
+            )),
             Some((
                 barim::tr!("모두 보기", "Show All"),
                 sel!(unhideAllApplications:),
@@ -39,6 +44,23 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
             )),
         ],
     );
+
+    // 기타 가리기는 ⌥⌘H. 서비스 하위 메뉴는 정보 밑에 두고 macOS가 채운다.
+    if let Some(item) = app_menu.itemAtIndex(3) {
+        item.setKeyEquivalentModifierMask(
+            NSEventModifierFlags::Option | NSEventModifierFlags::Command,
+        );
+    }
+    let services = NSMenu::initWithTitle(
+        NSMenu::alloc(mtm),
+        &NSString::from_str(barim::tr!("서비스", "Services")),
+    );
+    let services_item = NSMenuItem::new(mtm);
+    services_item.setTitle(&services.title());
+    services_item.setSubmenu(Some(&services));
+    app_menu.insertItem_atIndex(&services_item, 2);
+    app_menu.insertItem_atIndex(&NSMenuItem::separatorItem(mtm), 3);
+    app.setServicesMenu(Some(&services));
 
     let file_menu = add_submenu(
         &bar,
@@ -54,6 +76,11 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
                 barim::tr!("다른 이름으로 저장…", "Save As…"),
                 sel!(saveDocumentAs:),
                 "S",
+            )),
+            Some((
+                barim::tr!("저장된 상태로 되돌리기", "Revert to Saved"),
+                sel!(revertDocumentToSaved:),
+                "",
             )),
         ],
     );
@@ -85,6 +112,26 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
         )
     };
     file_menu.addItem(&restore);
+    file_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    for (label, action, key) in [
+        (
+            barim::tr!("페이지 설정…", "Page Setup…"),
+            sel!(showPageSetup:),
+            "P",
+        ),
+        (barim::tr!("인쇄…", "Print…"), sel!(printDocument:), "p"),
+    ] {
+        // SAFETY: 페이지 설정은 앱 델리게이트, 인쇄는 문서(창 델리게이트)가 받는다.
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(label),
+                Some(action),
+                &NSString::from_str(key),
+            )
+        };
+        file_menu.addItem(&item);
+    }
 
     let edit_menu = add_submenu(
         &bar,
@@ -265,11 +312,44 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
                 "m",
             )),
             Some((barim::tr!("확대/축소", "Zoom"), sel!(performZoom:), "")),
+            None,
+            Some((
+                barim::tr!("모두 앞으로 가져오기", "Bring All to Front"),
+                sel!(arrangeInFront:),
+                "",
+            )),
+        ],
+    );
+
+    // 도움말: macOS가 맨 위에 메뉴 검색 칸을 붙인다. 문서는 웹에 있다 (앱은 네트워크를
+    // 쓰지 않고, 브라우저가 연다).
+    let help_menu = add_submenu(
+        &bar,
+        mtm,
+        &NSString::from_str(barim::tr!("도움말", "Help")),
+        &[
+            Some((
+                barim::tr!("barim 도움말", "barim Help"),
+                sel!(openHelp:),
+                "?",
+            )),
+            None,
+            Some((
+                barim::tr!("문제 신고·문의…", "Report a Problem…"),
+                sel!(openIssues:),
+                "",
+            )),
+            Some((
+                barim::tr!("개인정보 처리방침", "Privacy Policy"),
+                sel!(openPrivacy:),
+                "",
+            )),
         ],
     );
 
     app.setMainMenu(Some(&bar));
     app.setWindowsMenu(Some(&window_menu));
+    app.setHelpMenu(Some(&help_menu));
 }
 
 /// (제목, 동작, 단축키). `None`은 구분선. 단축키 대문자는 Shift 포함.

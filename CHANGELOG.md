@@ -3,6 +3,22 @@
 이 프로젝트의 눈에 띄는 변경을 적는다. 형식은 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/)를,
 버전은 [유의적 버전](https://semver.org/lang/ko/)을 따른다.
 
+## [1.0.0] - 2026-12-17
+
+Mac App Store 첫 판.
+
+### 추가
+- 인쇄 (⌘P)와 페이지 설정 (⇧⌘P). 긴 줄은 종이 폭에서 접고, 머리말에 파일 이름, 꼬리말에 쪽 번호. 다크 모드에서도 검은 글자.
+- 파일 > 저장된 상태로 되돌리기.
+- 도움말 메뉴 (메뉴 검색 칸, 사용 설명서, 문제 신고, 개인정보 처리방침).
+- 앱 메뉴의 서비스와 기타 가리기 (⌥⌘H), 윈도우 메뉴의 모두 앞으로 가져오기.
+- 정보 창에 라이선스와 오픈소스 고지 (Credits).
+
+### 바뀜
+- 라이선스를 GNU GPL 3.0으로 (`LICENSE`).
+- 개인정보 처리방침 `PRIVACY.md` (한/영), 영어 사용 설명서 `docs/help.md`.
+- `BUILD_NUMBER`로 App Store에 올릴 빌드 번호(`CFBundleVersion`)를 따로 줄 수 있다.
+
 ## [0.1.0] - 2026-12-17
 
 첫 공개 버전.
@@ -50,4 +66,5 @@
 - `scripts/bundle.sh`로 `barim.app`과 zip 만들기 (ad-hoc 또는 Developer ID 서명, 공증, 겸용 바이너리).
 - GitHub Actions: develop과 PR마다 맥에서 서식·clippy·테스트·번들 검사, 태그(`v*`)를 올리면 릴리스 zip을 만들어 올림.
 
+[1.0.0]: https://github.com/psmng/barim/releases/tag/v1.0.0
 [0.1.0]: https://github.com/psmng/barim/releases/tag/v0.1.0

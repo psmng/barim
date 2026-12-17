@@ -18,6 +18,8 @@
 #                   (Xcode에서는 "Mac Installer Distribution"이라 부르는 인증서),
 #                   PROVISION_PROFILE=Mac App Store용 프로비저닝 프로파일(.provisionprofile) 경로,
 #                   TEAM_ID=팀 ID. 올리기는 Transporter 앱이나 `xcrun altool --upload-package`.
+#   BUILD_NUMBER    Info.plist의 CFBundleVersion (기본: Cargo.toml 버전). 같은 버전을
+#                   App Store에 다시 올릴 때 1.0.0.1처럼 올린다.
 #
 # 앱은 늘 App Sandbox(assets/barim.entitlements)로 서명한다. 네트워크 권한이 없어
 # macOS가 barim의 모든 네트워크 연결을 막는다.
@@ -56,11 +58,13 @@ fi
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/$NAME"
-sed "s/@VERSION@/$VERSION/g" assets/Info.plist > "$APP/Contents/Info.plist"
+sed -e "s/@VERSION@/$VERSION/g" -e "s/@BUILD@/${BUILD_NUMBER:-$VERSION}/g" assets/Info.plist > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp -R assets/ko.lproj "$APP/Contents/Resources/"
 # 개인정보 매니페스트(수집·추적 없음)와, 샌드박스 전 데이터를 컨테이너로 옮기는 목록.
 cp assets/PrivacyInfo.xcprivacy assets/container-migration.plist "$APP/Contents/Resources/"
+# 정보 창에 나오는 라이선스와 오픈소스 고지 (AppKit이 Credits.rtf를 찾아 보여 준다).
+cp assets/Credits.rtf "$APP/Contents/Resources/"
 
 # 3) 아이콘: assets/icon.png(1024) → 크기별 PNG → icns (macOS 기본 도구 sips, iconutil)
 ICONSET=target/release/$NAME.iconset

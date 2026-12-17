@@ -23,7 +23,7 @@ barim의 네트워크 연결을 막는다. 파일도 사용자가 열기·저장
 nm -u barim.app/Contents/MacOS/barim | grep -Ei 'socket|connect|getaddrinfo|nw_|CFNetwork|NSURLSession'   # 아무것도 안 나옴
 otool -L barim.app/Contents/MacOS/barim                                                                   # AppKit·Foundation·CoreText·CoreGraphics·CoreFoundation과 시스템 라이브러리뿐
 codesign -dv barim.app 2>&1 | grep flags                                                                   # runtime (hardened runtime)
-codesign -d --entitlements - barim.app                                                                     # app-sandbox, user-selected.read-write, bookmarks.app-scope뿐 (network 없음)
+codesign -d --entitlements - barim.app                                                                     # app-sandbox, user-selected.read-write, bookmarks.app-scope, print뿐 (network 없음)
 ```
 
 - 복사한 글은 기본으로 이 Mac에만 둔다 (유니버설 클립보드로 iPhone 등에 넘어가지 않음).
@@ -61,14 +61,16 @@ macOS 자체 기능(받아쓰기, 찾아보기, 열기 창의 iCloud Drive, 충�
 | 줄을 위로 / 아래로 | ⌥↑ / ⌥↓ |
 | 글자 크게 / 작게 / 기본 크기 | ⌘+ (⌘=) / ⌘- / ⌘0 |
 | 글꼴 고르기 (고정폭만) | ⌘T |
+| 인쇄 / 페이지 설정 | ⌘P / ⇧⌘P |
 
 줄을 바꾸면 윗줄 들여쓰기를 따른다 (편집 > 자동 들여쓰기로 끌 수 있다). 공백뿐인 줄에서 다시 줄을 바꾸면 그 줄 공백은 지운다.
 보기 메뉴에서 공백 보기(공백 `·`, 탭 `→`, 전각 공백 `□`, 줄 끝 `↵`), 탭 너비(2·4·8칸), 들여쓰기(탭, 공백 2·4·8칸)를 고른다. 글꼴·크기·탭 너비·공백 보기는 모든 창에 바로 적용되고 기억된다.
 보기 > 자동 줄바꿈을 켜면 긴 줄을 창 폭에서 공백 뒤(한자·가나는 글자 사이, 긴 낱말은 아무 데서나) 접어 보여 준다. 위·아래 화살표와 줄 처음/끝(Home End, ⌘← ⌘→)은 화면 줄 단위로 움직이고, 줄 번호는 각 줄의 첫 화면 줄에만 붙는다. 자동 줄바꿈 중에는 ⌥ 박스 선택을 쓰지 않는다. 8 MB보다 큰 파일은 창 크기 조절을 마친 뒤 다시 접는다.
 파일을 열면 앞부분의 들여쓰기를 보고 탭인지 공백 몇 칸인지 알아내 따른다 (알 수 없으면 설정대로). 지금 문서의 들여쓰기는 상태 표시줄 오른쪽에 보인다.
+인쇄하면 긴 줄은 종이 폭에서 접고, 머리말에 파일 이름, 꼬리말에 쪽 번호가 붙는다 (글자 크기는 8–11pt 사이로 맞춘다). 파일 > 저장된 상태로 되돌리기는 저장하지 않은 변경을 버린다.
 파일을 창(글 영역이나 줄 번호)에 끌어다 놓으면 탭으로 연다 (여러 개도).
 다른 프로그램이 연 파일을 바꾸면 그 창으로 돌아올 때 알아챈다. 이 창에서 고친 것이 없으면 조용히 다시 읽고(커서와 보던 자리는 그대로), 있으면 다시 읽을지 내 것을 둘지 묻는다. 창을 떠나지 않은 채 바뀐 파일을 저장하려 하면 덮어쓸지 묻는다. 파일이 지워졌으면 알리고, 저장하면 다시 만든다. 파일을 계속 지켜보지는 않는다 (창이 앞으로 올 때만 본다).
-고친 문서는 몇 초마다 `~/Library/Application Support/barim/recovery/`에 따로 적어 둔다 (큰 문서는 크기에 비례해 덜 자주, 뒤쪽 스레드에서). 앱이 갑자기 꺼지면 다음에 켤 때 그 글을 되살려 탭으로 연다 (원래 파일이 있으면 그 경로로, 저장할 것이 있는 상태로). 저장하거나 버리면 지운다.
+고친 문서는 몇 초마다 앱 컨테이너의 `Library/Application Support/barim/recovery/`에 따로 적어 둔다 (큰 문서는 크기에 비례해 덜 자주, 뒤쪽 스레드에서). 앱이 갑자기 꺼지면 다음에 켤 때 그 글을 되살려 탭으로 연다 (원래 파일이 있으면 그 경로로, 저장할 것이 있는 상태로). 저장하거나 버리면 지운다.
 끝낼 때 열려 있던 창과 탭, 커서와 보던 자리를 기억했다가 다시 켤 때 연다 (파일 > 끝낼 때 열린 파일 기억으로 끌 수 있다). 새 문서(파일 없는 것)는 기억하지 않는다.
 메뉴와 알림은 시스템 언어를 따라 한국어 또는 영어로 나온다 (선호 언어 목록에서 둘 중 앞에 있는 쪽, 둘 다 없으면 영어). 앱만 다른 언어로 쓰려면 시스템 설정 > 일반 > 언어 및 지역 > 응용 프로그램에서 barim을 고른다.
 VoiceOver로 글을 읽고 커서·선택을 따라갈 수 있다 (글 영역으로 보인다). 2 MB보다 큰 문서는 커서 위아래 1,000줄씩만 VoiceOver에 보인다.
@@ -136,14 +138,14 @@ INSTALLER_IDENTITY="3rd Party Mac Developer Installer: 이름 (팀ID)" \
 PROVISION_PROFILE=~/Downloads/barim_MAS.provisionprofile scripts/bundle.sh
 ```
 
-나온 `target/release/bundle/barim-버전.pkg`를 Transporter 앱으로 올린다. 올릴 때마다 `Cargo.toml` 버전을 올려야 한다
-(`CFBundleVersion`이 같으면 거절된다).
+나온 `target/release/bundle/barim-버전.pkg`를 Transporter 앱으로 올린다. 올릴 때마다 `CFBundleVersion`이 달라야 한다
+(같으면 거절된다). 버전을 그대로 두고 다시 올릴 때는 `BUILD_NUMBER=1.0.0.1`처럼 빌드 번호만 올린다.
 
 ### CI와 릴리스
 
 - `.github/workflows/ci.yml`: develop에 올릴 때와 master로 가는 PR마다 맥에서 서식, clippy, 테스트,
   vi 무작위 키 시험, Intel 빌드, 번들을 검사하고 바이너리 크기를 요약에 적는다. 만든 앱 zip은 7일간 받을 수 있다.
-- `.github/workflows/release.yml`: `Cargo.toml`의 버전과 같은 태그(예: `v0.1.0`)를 올리면 겸용 앱을 만들어
+- `.github/workflows/release.yml`: `Cargo.toml`의 버전과 같은 태그(예: `v1.0.0`)를 올리면 겸용 앱을 만들어
   GitHub 릴리스에 올린다. 설명은 `CHANGELOG.md`의 그 버전 부분이다.
   저장소 Secrets에 `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`(Developer ID 인증서)가 있으면 그것으로 서명하고,
   `NOTARY_KEY`, `NOTARY_KEY_ID`, `NOTARY_ISSUER`(App Store Connect API 키)까지 있으면 공증도 받는다.
@@ -158,3 +160,9 @@ PROVISION_PROFILE=~/Downloads/barim_MAS.provisionprofile scripts/bundle.sh
 검은 판에 바탕체로 "바림"을 쓰고 옥색 밑줄 커서를 붙인 모양이고, 글씨는 흰색에서 옥색으로 바림된다.
 `scripts/make_icon.py 글꼴.ttf assets/icon.png`로 다시 만들 수 있다
 (Pillow 필요, 글꼴은 Google Fonts의 나눔명조 ExtraBold, OFL).
+
+## 라이선스
+
+[GNU GPL 3.0](LICENSE). 쓰는 오픈소스(objc2 계열, regex-lite, bitflags, Rust 표준 라이브러리)의 고지는
+[assets/Credits.rtf](assets/Credits.rtf)에 있고, 앱의 정보 창(barim에 관하여)에도 나온다.
+개인정보 처리방침은 [PRIVACY.md](PRIVACY.md).
