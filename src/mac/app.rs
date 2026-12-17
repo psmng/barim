@@ -102,7 +102,12 @@ define_class!(
         #[unsafe(method(application:openURLs:))]
         fn open_urls(&self, _app: &NSApplication, urls: &NSArray<NSURL>) {
             for i in 0..urls.count() {
-                if let Some(path) = urls.objectAtIndex(i).path() {
+                let url = urls.objectAtIndex(i);
+                // 파일만 연다 (URL 스킴은 등록하지 않았지만, 들어와도 경로로 착각하지 않게).
+                if !url.isFileURL() {
+                    continue;
+                }
+                if let Some(path) = url.path() {
                     let path = PathBuf::from(path.to_string());
                     if self.ivars().launched.get() {
                         open_path(self.mtm(), &path);
@@ -339,6 +344,12 @@ define_class!(
             }
         }
 
+        /// 편집 > 다른 기기와 클립보드 공유 (유니버설 클립보드)
+        #[unsafe(method(toggleShareClipboard:))]
+        fn toggle_share_clipboard(&self, _sender: Option<&AnyObject>) {
+            prefs::set_share_clipboard(!prefs::share_clipboard());
+        }
+
         /// 보기 > 탭 너비 > (tag 칸)
         #[unsafe(method(setTabWidth:))]
         fn set_tab_width(&self, sender: Option<&NSMenuItem>) {
@@ -371,6 +382,14 @@ define_class!(
                 }
                 Some(s) if s == sel!(toggleRestoreSession:) => {
                     item.setState(if prefs::restore_session() {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                    true
+                }
+                Some(s) if s == sel!(toggleShareClipboard:) => {
+                    item.setState(if prefs::share_clipboard() {
                         NSControlStateValueOn
                     } else {
                         NSControlStateValueOff

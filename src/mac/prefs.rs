@@ -4,6 +4,7 @@ use objc2_foundation::{NSString, NSUserDefaults};
 
 const AUTO_INDENT_KEY: &str = "autoIndent";
 const RESTORE_SESSION_KEY: &str = "restoreSession";
+const SHARE_CLIPBOARD_KEY: &str = "shareClipboard";
 const FONT_NAME_KEY: &str = "fontName";
 const FONT_SIZE_KEY: &str = "fontSize";
 const TAB_WIDTH_KEY: &str = "tabWidth";
@@ -44,6 +45,15 @@ pub fn restore_session() -> bool {
 
 pub fn set_restore_session(on: bool) {
     defaults().setBool_forKey(on, &key(RESTORE_SESSION_KEY));
+}
+
+/// 복사한 글을 유니버설 클립보드로 다른 Apple 기기에도 넘길지. 기본은 꺼짐 (이 Mac에만).
+pub fn share_clipboard() -> bool {
+    defaults().boolForKey(&key(SHARE_CLIPBOARD_KEY))
+}
+
+pub fn set_share_clipboard(on: bool) {
+    defaults().setBool_forKey(on, &key(SHARE_CLIPBOARD_KEY));
 }
 
 pub fn auto_indent() -> bool {

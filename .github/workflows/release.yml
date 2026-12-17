@@ -1,6 +1,9 @@
 # v로 시작하는 태그(예: v0.1.0)를 올리면 Apple Silicon + Intel 겸용 앱을 만들어
 # GitHub 릴리스에 올린다. 릴리스 설명은 CHANGELOG.md의 그 버전 부분.
 #
+# 받은 사람은 zip 옆의 .sha256과 GitHub 빌드 출처 증명으로 이 저장소의 이 워크플로가
+# 만든 파일인지 확인할 수 있다:  gh attestation verify barim-<버전>.zip --repo psmng/barim
+#
 # 저장소 Secrets가 있으면 Developer ID로 서명하고 공증까지 받는다 (없으면 ad-hoc 서명).
 #   MACOS_CERT_P12       Developer ID Application 인증서 .p12를 base64로
 #   MACOS_CERT_PASSWORD  그 .p12의 암호
@@ -14,14 +17,18 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: write      # 릴리스 만들기
+  id-token: write      # 빌드 출처 증명 서명
+  attestations: write  # 빌드 출처 증명 올리기
 
 jobs:
   release:
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: 태그와 Cargo.toml 버전 확인
         run: |
@@ -39,7 +46,7 @@ jobs:
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - name: 테스트
-        run: cargo test --lib
+        run: cargo test --locked --lib
 
       - name: 서명 인증서 (있으면)
         env:
@@ -82,6 +89,11 @@ jobs:
       - name: 번들 (겸용)
         run: UNIVERSAL=1 scripts/bundle.sh
 
+      - name: 빌드 출처 증명
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: target/release/bundle/barim-${{ env.VERSION }}.zip
+
       - name: 릴리스
         env:
           GH_TOKEN: ${{ github.token }}
@@ -97,6 +109,7 @@ jobs:
             exit 1
           fi
           gh release create "$GITHUB_REF_NAME" "target/release/bundle/barim-$VERSION.zip" \
+            "target/release/bundle/barim-$VERSION.zip.sha256" \
             --title "barim $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
 
       - name: 정리

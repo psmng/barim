@@ -20,6 +20,64 @@ pub fn data_dir() -> Option<PathBuf> {
     Some(Path::new(&home).join("Library/Application Support/barim"))
 }
 
+/// 나만 들어갈 수 있는 폴더(700)를 만든다. 이미 있으면 권한을 좁힌다.
+/// 복구 파일에는 저장하지 않은 글이, 세션과 최근 목록에는 연 파일 경로가 들어 있다.
+pub fn private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        builder.mode(0o700);
+        builder.create(dir)?;
+        let meta = fs::metadata(dir)?;
+        if meta.permissions().mode() & 0o077 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    builder.create(dir)
+}
+
+/// `file`을 나만 읽고 쓰는 파일(600)로 통째로 쓴다. 쓰는 중에 꺼져도 옛 파일이
+/// 남도록 `<이름>.tmp`에 다 쓰고 디스크에 내린 뒤 바꿔 단다. 폴더도 [`private_dir`]로.
+pub fn write_private(
+    file: &Path,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<()> {
+    if let Some(dir) = file.parent() {
+        private_dir(dir)?;
+    }
+    let mut temp = file.as_os_str().to_owned();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    let result = (|| {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let handle = options.open(&temp)?;
+        // 전에 남은 임시 파일이 넓은 권한이었을 수도 있다.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            handle.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        let mut out = io::BufWriter::new(handle);
+        write(&mut out)?;
+        out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        fs::rename(&temp, file)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
 /// 복구 파일 하나의 내용.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recovery {
@@ -48,17 +106,12 @@ pub fn write_recovery<'a>(
     stamp: Option<&Stamp>,
     chunks: impl IntoIterator<Item = &'a [u8]>,
 ) -> io::Result<()> {
-    if let Some(dir) = file.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let temp = file.with_extension("tmp");
-    {
-        let mut out = io::BufWriter::new(fs::File::create(&temp)?);
-        // 줄바꿈이 든 경로는 머리를 깨뜨리므로 경로 없이 (새 문서처럼) 남긴다.
-        let path = path
-            .and_then(Path::to_str)
-            .filter(|p| !p.contains('\n'))
-            .unwrap_or("");
+    // 줄바꿈이 든 경로는 머리를 깨뜨리므로 경로 없이 (새 문서처럼) 남긴다.
+    let path = path
+        .and_then(Path::to_str)
+        .filter(|p| !p.contains('\n'))
+        .unwrap_or("");
+    write_private(file, |out| {
         write!(
             out,
             "{RECOVERY_MAGIC}\npath\t{path}\nencoding\t{encoding}\n"
@@ -70,9 +123,8 @@ pub fn write_recovery<'a>(
         for chunk in chunks {
             out.write_all(chunk)?;
         }
-        out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-    }
-    fs::rename(&temp, file)
+        Ok(())
+    })
 }
 
 /// 복구 파일을 읽는다.
@@ -333,6 +385,28 @@ mod tests {
         assert!(!file.with_extension("tmp").exists());
         fs::write(&file, "아무 글").unwrap();
         assert!(read_recovery(&file).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn data_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = temp_dir("private");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let sub = dir.join("recovery");
+        let file = sub.join("1-1");
+        write_recovery(&file, None, 0, None, [b"secret".as_slice()]).unwrap();
+        assert_eq!(mode(&sub), 0o700);
+        assert_eq!(mode(&file), 0o600);
+        // 넓게 열려 있던 폴더와 파일도 좁힌다.
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&file, |out| out.write_all(b"x")).unwrap();
+        assert_eq!((mode(&sub), mode(&file)), (0o700, 0o600));
+        private_dir(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
         let _ = fs::remove_dir_all(&dir);
     }
 

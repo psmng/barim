@@ -22,7 +22,10 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
+      # 액션은 태그가 아니라 커밋으로 고정한다 (태그가 바뀌어도 다른 코드가 돌지 않게).
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Rust
         run: |
@@ -36,16 +39,16 @@ jobs:
         run: cargo fmt --check
 
       - name: clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: 테스트
-        run: cargo test --lib
+        run: cargo test --locked --lib
 
       - name: vi 무작위 키 시험 (패닉이면 글을 잃으므로)
-        run: cargo test --release --lib fuzz_keys -- --ignored
+        run: cargo test --locked --release --lib fuzz_keys -- --ignored
 
       - name: Intel 빌드 확인
-        run: cargo check --release --target x86_64-apple-darwin
+        run: cargo check --locked --release --target x86_64-apple-darwin
 
       - name: 번들
         run: scripts/bundle.sh
@@ -65,7 +68,7 @@ jobs:
             echo "| 앱 zip | $(stat -f%z target/release/bundle/barim-*.zip) B |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: barim-app
           path: target/release/bundle/barim-*.zip

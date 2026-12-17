@@ -11,6 +11,31 @@
 - 박스(열) 선택과 다중 커서
 - vi 모드 (편집 > vi 모드)
 
+## 보안과 개인정보
+
+barim은 네트워크를 쓰지 않는다. 업데이트 확인, 사용 통계, 충돌 보고, 원격 글꼴 같은 것이 없고,
+코드와 의존성(objc2 계열, bitflags, regex-lite)에 소켓이나 URL 요청이 한 줄도 없다. 직접 확인하려면:
+
+```sh
+nm -u barim.app/Contents/MacOS/barim | grep -Ei 'socket|connect|getaddrinfo|nw_|CFNetwork|NSURLSession'   # 아무것도 안 나옴
+otool -L barim.app/Contents/MacOS/barim                                                                   # AppKit·Foundation·CoreText·CoreGraphics·CoreFoundation과 시스템 라이브러리뿐
+codesign -dv barim.app 2>&1 | grep flags                                                                   # runtime (hardened runtime)
+```
+
+- 복사한 글은 기본으로 이 Mac에만 둔다 (유니버설 클립보드로 iPhone 등에 넘어가지 않음).
+  편집 > 다른 기기와 클립보드 공유를 켜면 넘어간다.
+- 저장하지 않은 글의 복구 파일, 세션, 최근 목록은 `~/Library/Application Support/barim`에
+  나만 읽을 수 있게(폴더 700, 파일 600) 두고, 복구 폴더는 Time Machine 백업에서 뺀다.
+  저장하거나 닫으면 복구 파일은 지운다.
+- 저장은 매번 다른 이름의 임시 파일을 새로 만들어(이미 있으면 따라가지 않음) 다 쓴 뒤 바꿔 단다.
+  덮어쓰는 파일의 내용은 다 쓸 때까지 나만 읽을 수 있다.
+- FIFO나 장치 파일은 열지 않는다. 앱은 hardened runtime으로 서명되고 권한(entitlements)은 없다.
+- 릴리스 zip에는 SHA-256과 GitHub 빌드 출처 증명이 붙는다:
+  `shasum -a 256 -c barim-버전.zip.sha256`, `gh attestation verify barim-버전.zip --repo psmng/barim`.
+
+macOS 자체 기능(받아쓰기, 찾아보기, 열기 창의 iCloud Drive, 충돌 보고서 공유, Gatekeeper 확인)은
+시스템 설정을 따른다. 취약점 제보는 [SECURITY.md](SECURITY.md).
+
 ## 단축키 (기본 편집 외)
 
 | 동작 | 키 |
@@ -98,7 +123,8 @@ SIGN_IDENTITY="Developer ID Application: 이름 (팀ID)" NOTARY_PROFILE=barim-no
   GitHub 릴리스에 올린다. 설명은 `CHANGELOG.md`의 그 버전 부분이다.
   저장소 Secrets에 `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`(Developer ID 인증서)가 있으면 그것으로 서명하고,
   `NOTARY_KEY`, `NOTARY_KEY_ID`, `NOTARY_ISSUER`(App Store Connect API 키)까지 있으면 공증도 받는다.
-  없으면 ad-hoc 서명이다.
+  없으면 ad-hoc 서명이다. zip 옆에 SHA-256 파일을 올리고 빌드 출처 증명(attestation)을 남긴다.
+- 두 워크플로 모두 액션을 커밋 SHA로 고정하고, 의존성은 `Cargo.lock` 그대로(`--locked`) 빌드한다.
 
 새 버전을 낼 때: `Cargo.toml` 버전과 `CHANGELOG.md`를 고쳐 master에 합친 뒤 `git tag v버전 && git push origin v버전`.
 

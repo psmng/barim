@@ -112,8 +112,16 @@ pub fn load(
     codec: &dyn Codec,
     mapper: &dyn Mapper,
 ) -> io::Result<Loaded> {
+    let meta = fs::metadata(path)?;
+    // FIFO나 장치 파일(/dev/zero 등)은 읽다가 멈추거나 끝없이 읽으므로 열지 않는다.
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            crate::tr!("보통 파일이 아닙니다.", "Not a regular file."),
+        ));
+    }
     #[cfg(unix)]
-    if fs::metadata(path)?.len() >= MAP_MIN_BYTES
+    if meta.len() >= MAP_MIN_BYTES
         && let Some(map) = mapper.snapshot(path)
     {
         return load_mapped(map, forced, codec);
@@ -217,14 +225,10 @@ pub fn save(path: &Path, buffer: &Buffer, encoding: Encoding, codec: &dyn Codec)
     let name = target
         .file_name()
         .ok_or_else(|| io::Error::other("파일 이름이 없음"))?;
-    let tmp = dir.join(format!(
-        ".{}.barim-{}.tmp",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
+    let original = fs::metadata(&target).ok();
+    let (mut file, tmp) = create_temp(dir, &name.to_string_lossy(), original.is_some())?;
 
     let result = (|| {
-        let mut file = File::create(&tmp)?;
         match encoding {
             Encoding::Utf8 | Encoding::Utf8Bom => {
                 if encoding == Encoding::Utf8Bom {
@@ -240,15 +244,63 @@ pub fn save(path: &Path, buffer: &Buffer, encoding: Encoding, codec: &dyn Codec)
             }
         }
         file.sync_all()?;
-        if let Ok(meta) = fs::metadata(&target) {
-            fs::set_permissions(&tmp, meta.permissions())?;
+        if let Some(meta) = &original {
+            file.set_permissions(meta.permissions())?;
         }
+        drop(file);
         fs::rename(&tmp, &target)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// 저장할 임시 파일을 `dir`에 새로 만든다. 이름은 매번 다르고, 같은 이름이 이미
+/// 있으면 (남이 미리 놓아 둔 파일이나 심볼릭 링크라도) 열지 않고 다른 이름으로 다시
+/// 만든다. 그래서 여럿이 쓰는 폴더(/tmp 등)에서도 남의 링크를 따라가 엉뚱한 파일을
+/// 덮어쓰지 않는다.
+///
+/// `private`이면 (기존 파일을 덮어쓸 때) 다 쓰기 전까지는 나만 읽을 수 있게 만든다.
+/// 원래 권한은 다 쓴 뒤에 붙인다. 새 파일은 보통 권한(umask)으로 만든다.
+fn create_temp(dir: &Path, name: &str, private: bool) -> io::Result<(File, PathBuf)> {
+    let mut last = None;
+    for attempt in 0..16u32 {
+        let tmp = dir.join(format!(".{name}.barim-{:016x}.tmp", temp_token(attempt)));
+        let mut options = fs::OpenOptions::new();
+        // create_new = O_CREAT | O_EXCL: 이미 있으면 (링크여도) 실패하고 따라가지 않는다.
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        match options.open(&tmp) {
+            Ok(file) => return Ok((file, tmp)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => last = Some(err),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last.unwrap_or_else(|| io::Error::other("임시 파일을 만들 수 없음")))
+}
+
+/// 임시 파일 이름에 붙일, 미리 짐작하기 어려운 값. 시각, 프로세스 번호, 횟수와
+/// 표준 라이브러리의 무작위 해시 키를 섞는다 (난수 crate를 넣지 않으려고).
+fn temp_token(attempt: u32) -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    h.write_u128(now);
+    h.write_u32(std::process::id());
+    h.write_u32(attempt);
+    h.write_u64(COUNT.fetch_add(1, Ordering::Relaxed));
+    h.finish()
 }
 
 fn resolve_symlink(path: &Path) -> PathBuf {
@@ -432,6 +484,70 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn save_writes_through_private_unique_temp_and_leaves_nothing() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = temp_dir("private");
+        let path = dir.join("secret.txt");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        // 예전 이름 규칙(pid)으로 미리 놓인 링크는 이제 쓰이지 않는다.
+        let victim = dir.join("victim");
+        fs::write(&victim, "keep").unwrap();
+        let old_name = dir.join(format!(".secret.txt.barim-{}.tmp", std::process::id()));
+        symlink(&victim, &old_name).unwrap();
+
+        let (file, tmp) = create_temp(&dir, "secret.txt", true).unwrap();
+        let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        drop(file);
+        fs::remove_file(&tmp).unwrap();
+        assert_ne!(temp_token(0), temp_token(0));
+
+        save(
+            &path,
+            &Buffer::from_bytes(b"new".to_vec()),
+            Encoding::Utf8,
+            &FakeCodec,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let mut names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let expected = [
+            old_name.file_name().unwrap().to_str().unwrap(),
+            "secret.txt",
+            "victim",
+        ];
+        assert_eq!(names, expected);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_refuses_special_files() {
+        let dir = temp_dir("special");
+        let fifo = dir.join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if made.is_ok_and(|s| s.success()) {
+            let err = load(&fifo, None, &FakeCodec, &NoMapper).err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        let err = load(Path::new("/dev/zero"), None, &FakeCodec, &NoMapper)
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(load(&dir, None, &FakeCodec, &NoMapper).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn save_creates_new_file() {
         let dir = temp_dir("new");
@@ -439,6 +555,49 @@ mod tests {
         let buffer = Buffer::from_bytes("새 파일".as_bytes().to_vec());
         save(&path, &buffer, Encoding::Utf8, &FakeCodec).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "새 파일");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 아무 바이트를 읽어도 멈추지 않고, 고치지 않고 저장하면 같은 바이트가 나온다
+    /// (판별·대체 인코딩 경로 전체). 악성 파일을 열어도 앱이 꺼지거나 파일이 바뀌지 않게.
+    #[test]
+    fn random_bytes_load_without_panic_and_save_unchanged() {
+        let pieces: [&[u8]; 14] = [
+            b"a",
+            b"\n",
+            b"\r\n",
+            b"\x00",
+            b"\xEF\xBB\xBF",
+            b"\xFF\xFE",
+            b"\xFE\xFF",
+            b"\xB0\xA1",
+            b"\xC7\xD1",
+            b"\x81\x41",
+            b"\x80",
+            b"\xC3",
+            b"\xE2\x82",
+            "한".as_bytes(),
+        ];
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let dir = temp_dir("random");
+        let path = dir.join("x");
+        for _ in 0..400 {
+            let mut bytes = Vec::new();
+            for _ in 0..(next() % 40) {
+                bytes.extend_from_slice(pieces[(next() % pieces.len() as u64) as usize]);
+            }
+            let loaded = load_bytes(bytes.clone(), None, &FakeCodec).unwrap();
+            // FakeCodec은 UTF-16을 모르므로 그 BOM이면 저장이 안 될 수 있다 (맥에서는 CF가 한다).
+            if save(&path, &loaded.buffer, loaded.encoding, &FakeCodec).is_ok() {
+                assert_eq!(fs::read(&path).unwrap(), bytes, "{:?}", loaded.encoding);
+            }
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

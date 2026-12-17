@@ -5,7 +5,8 @@
 #
 # 환경 변수 (모두 선택):
 #   SIGN_IDENTITY   서명 인증서 이름. 기본 "-"(ad-hoc, 이 Mac에서만 쓰기 좋음).
-#                   "Developer ID Application: …"을 주면 hardened runtime + 타임스탬프로 서명.
+#                   "Developer ID Application: …"을 주면 타임스탬프까지 붙여 서명.
+#                   어느 쪽이든 hardened runtime을 켠다 (다른 코드 끼워 넣기 차단).
 #   NOTARY_PROFILE  `xcrun notarytool store-credentials`로 저장한 프로필 이름.
 #                   주면 공증을 받고 번들에 붙인다 (Developer ID 서명 필요).
 #   NOTARY_KEY_FILE, NOTARY_KEY_ID, NOTARY_ISSUER
@@ -24,15 +25,15 @@ SIGN_IDENTITY=${SIGN_IDENTITY:--}
 
 # 1) 빌드
 if [ "${UNIVERSAL:-}" = 1 ]; then
-    cargo build --release --target aarch64-apple-darwin
-    cargo build --release --target x86_64-apple-darwin
+    cargo build --release --locked --target aarch64-apple-darwin
+    cargo build --release --locked --target x86_64-apple-darwin
     BIN=target/release/bundle-bin
     mkdir -p "$(dirname "$BIN")"
     lipo -create -output "$BIN" \
         target/aarch64-apple-darwin/release/$NAME \
         target/x86_64-apple-darwin/release/$NAME
 else
-    cargo build --release
+    cargo build --release --locked
     BIN=target/release/$NAME
 fi
 
@@ -61,9 +62,11 @@ done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/$NAME.icns"
 rm -rf "$ICONSET"
 
-# 4) 서명
+# 4) 서명. hardened runtime(--options runtime)은 ad-hoc에도 켠다: DYLD_INSERT_LIBRARIES 같은
+#    환경 변수로 다른 라이브러리를 끼워 넣거나, 디버거가 붙거나, 서명 안 된 코드를
+#    메모리에서 돌리는 것을 막는다. 권한(entitlements)은 하나도 주지 않는다.
 if [ "$SIGN_IDENTITY" = "-" ]; then
-    codesign --force --sign - "$APP"
+    codesign --force --options runtime --sign - "$APP"
 else
     codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
 fi
@@ -86,5 +89,8 @@ if [ -n "${NOTARY_PROFILE:-}" ] || [ -n "${NOTARY_KEY_FILE:-}" ]; then
     rm -f "$ZIP"
     ditto -c -k --keepParent "$APP" "$ZIP"
 fi
+
+# 7) 받은 사람이 확인할 SHA-256 (shasum -a 256 -c barim-<버전>.zip.sha256)
+(cd "$OUT" && shasum -a 256 "$NAME-$VERSION.zip" > "$NAME-$VERSION.zip.sha256")
 
 echo "만듦: $APP ($(du -sk "$APP" | cut -f1) KB), $ZIP"
