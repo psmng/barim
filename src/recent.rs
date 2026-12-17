@@ -69,10 +69,8 @@ impl Recent {
     }
 
     pub fn save(&self, file: &Path) -> io::Result<()> {
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(file, self.serialize())
+        let text = self.serialize();
+        crate::session::write_private(file, |out| out.write_all(text.as_bytes()))
     }
 }
 

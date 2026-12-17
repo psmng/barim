@@ -8,7 +8,9 @@ use barim::text::file;
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message};
 use objc2_app_kit::{NSApplication, NSScreen, NSWindow, NSWindowTabbingMode};
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{
+    NSNumber, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLIsExcludedFromBackupKey,
+};
 
 use super::codec::CfCodec;
 use super::document::{self, Document};
@@ -17,6 +19,24 @@ use super::mapper::SnapshotMapper;
 /// 복구 파일 폴더.
 fn recovery_dir() -> Option<PathBuf> {
     Some(session::data_dir()?.join("recovery"))
+}
+
+/// 데이터 폴더를 나만 들어갈 수 있게(700) 만들고, 복구 폴더는 Time Machine 백업에서
+/// 뺀다 (저장하지 않은 글, 비밀이 든 글의 사본이 백업에 남지 않게).
+fn prepare_dirs(recovery: &Path) {
+    if let Some(data) = recovery.parent() {
+        let _ = session::private_dir(data);
+    }
+    if session::private_dir(recovery).is_err() {
+        return;
+    }
+    let Some(path) = recovery.to_str() else {
+        return;
+    };
+    let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path), true);
+    let yes = NSNumber::new_bool(true);
+    // SAFETY: Foundation 상수 키에 그 키가 받는 NSNumber(BOOL)를 넘긴다.
+    let _ = unsafe { url.setResourceValue_forKey_error(Some(&yes), NSURLIsExcludedFromBackupKey) };
 }
 
 /// 이 프로세스의 문서 `id`의 복구 파일.
@@ -33,6 +53,7 @@ pub fn recover(mtm: MainThreadMarker) -> usize {
     let Some(dir) = recovery_dir() else {
         return 0;
     };
+    prepare_dirs(&dir);
     for temp in session::stale_temps(&dir, session::process_alive) {
         let _ = std::fs::remove_file(temp);
     }
@@ -102,10 +123,8 @@ pub fn save_session() {
             selected,
         });
     }
-    if let Some(dir) = file.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(file, session::serialize_session(&windows));
+    let text = session::serialize_session(&windows);
+    let _ = session::write_private(&file, |out| out.write_all(text.as_bytes()));
 }
 
 /// 지금 탭 묶음마다 앞에 보이는 창과 key 창. 끝낼 때 저장을 묻느라 다른 탭을

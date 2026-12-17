@@ -25,8 +25,9 @@ use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSColor, NSCompositingOperation,
     NSControlStateValueOff, NSControlStateValueOn, NSDragOperation, NSDraggingDestination,
     NSDraggingInfo, NSEvent, NSEventModifierFlags, NSGraphicsContext, NSMenuItem, NSPasteboard,
-    NSPasteboardTypeFileURL, NSPasteboardTypeString, NSRectFill, NSRectFillUsingOperation,
-    NSRulerView, NSTextField, NSTextInputClient, NSView, NSViewFrameDidChangeNotification,
+    NSPasteboardContentsOptions, NSPasteboardTypeFileURL, NSPasteboardTypeString, NSRectFill,
+    NSRectFillUsingOperation, NSRulerView, NSTextField, NSTextInputClient, NSView,
+    NSViewFrameDidChangeNotification,
 };
 use objc2_core_foundation::{
     CFAttributedString, CFDictionary, CFMutableAttributedString, CFRange, CFRetained, CFString,
@@ -2084,10 +2085,15 @@ fn intersect(a: NSRect, b: NSRect) -> NSRect {
     )
 }
 
-/// 시스템 클립보드에 글자를 넣는다.
+/// 시스템 클립보드에 글자를 넣는다. 설정에서 켜지 않았으면 이 Mac에만 두어
+/// 유니버설 클립보드로 다른 기기에 넘어가지 않게 한다.
 fn set_clipboard(text: &str) {
     let pasteboard = NSPasteboard::generalPasteboard();
-    pasteboard.clearContents();
+    if super::prefs::share_clipboard() {
+        pasteboard.clearContents();
+    } else {
+        pasteboard.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+    }
     // SAFETY: AppKit이 정의한 상수를 읽기만 한다.
     pasteboard.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
 }

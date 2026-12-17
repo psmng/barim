@@ -51,6 +51,8 @@ fn file_paths(pasteboard: &NSPasteboard) -> Vec<PathBuf> {
         .map(|i| items.objectAtIndex(i))
         .filter_map(|item| item.stringForType(kind))
         .filter_map(|url| NSURL::URLWithString(&url))
+        // file:// 만. 다른 주소의 경로 부분을 이 Mac의 파일로 잘못 열지 않는다.
+        .filter(|url| url.isFileURL())
         .filter_map(|url| url.path())
         .map(|path: objc2::rc::Retained<NSString>| PathBuf::from(path.to_string()))
         .filter(|path| !path.is_dir())

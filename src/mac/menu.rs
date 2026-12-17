@@ -98,6 +98,14 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
             Some((barim::tr!("복사하기", "Copy"), sel!(copy:), "c")),
             Some((barim::tr!("붙이기", "Paste"), sel!(paste:), "v")),
             Some((barim::tr!("전체 선택", "Select All"), sel!(selectAll:), "a")),
+            Some((
+                barim::tr!(
+                    "다른 기기와 클립보드 공유",
+                    "Share Clipboard with Other Devices"
+                ),
+                sel!(toggleShareClipboard:),
+                "",
+            )),
             None,
             Some((barim::tr!("찾기…", "Find…"), sel!(showFindPanel:), "f")),
             Some((barim::tr!("다음 찾기", "Find Next"), sel!(findNext:), "g")),

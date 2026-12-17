@@ -948,4 +948,73 @@ mod tests {
         let number = spans[0].iter().find(|s| s.kind == Kind::Number).unwrap();
         assert_eq!(number.range, 4..11); // 1 + FE0F + 20E3 전체
     }
+
+    /// 아무 글(깨진 주석, 끝나지 않은 문자열, 이모지 조합)로도 모든 언어에서 멈추지 않고,
+    /// 칠한 범위는 늘 줄 안의 글자 경계다. 악성 파일을 열어도 앱이 꺼지지 않게.
+    #[test]
+    fn random_text_never_panics_in_any_syntax() {
+        let pieces = [
+            "/*",
+            "*/",
+            "//",
+            "#",
+            "--",
+            "\"",
+            "'",
+            "`",
+            "\"\"\"",
+            "'''",
+            "r#\"",
+            "\"#",
+            "<!--",
+            "-->",
+            "\\",
+            "\\\"",
+            "0x",
+            "1e",
+            ".5",
+            "_",
+            "a",
+            "fn",
+            "if",
+            " ",
+            "\t",
+            "한",
+            "👍🏽",
+            "e\u{301}",
+            "\u{FE0F}\u{20E3}",
+            "\r",
+            "${",
+            "}",
+            "[[",
+            "]]",
+            "=",
+            "@",
+            "$",
+            "%",
+        ];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for syntax in SYNTAXES {
+            let mut state = State::default();
+            for _ in 0..300 {
+                let mut line = String::new();
+                for _ in 0..(next() % 24) {
+                    line.push_str(pieces[(next() % pieces.len() as u64) as usize]);
+                }
+                let (spans, end) = syntax.line(&line, state);
+                for span in &spans {
+                    assert!(span.range.start <= span.range.end && span.range.end <= line.len());
+                    assert!(line.is_char_boundary(span.range.start));
+                    assert!(line.is_char_boundary(span.range.end));
+                }
+                state = end;
+            }
+        }
+    }
 }
