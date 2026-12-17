@@ -336,6 +336,15 @@ define_class!(
             }
         }
 
+        /// 파일 > 페이지 설정… (⇧⌘P). 메뉴에서 NSApplication의 runPageLayout:을 바로
+        /// 부르면 AppKit이 항목을 꺼 두므로 여기서 대신 부른다.
+        #[unsafe(method(showPageSetup:))]
+        fn show_page_setup(&self, _sender: Option<&AnyObject>) {
+            let app = NSApplication::sharedApplication(self.mtm());
+            // SAFETY: NSApplication의 runPageLayout:은 보낸 쪽(nil 가능)만 받는다.
+            let _: () = unsafe { msg_send![&*app, runPageLayout: None::<&AnyObject>] };
+        }
+
         /// 도움말 > barim 도움말 (⌘?): 시스템 언어에 맞는 사용 설명서.
         #[unsafe(method(openHelp:))]
         fn open_help(&self, _sender: Option<&AnyObject>) {

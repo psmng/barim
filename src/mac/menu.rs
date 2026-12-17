@@ -116,12 +116,12 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
     for (label, action, key) in [
         (
             barim::tr!("페이지 설정…", "Page Setup…"),
-            sel!(runPageLayout:),
+            sel!(showPageSetup:),
             "P",
         ),
         (barim::tr!("인쇄…", "Print…"), sel!(printDocument:), "p"),
     ] {
-        // SAFETY: 페이지 설정은 NSApplication, 인쇄는 문서(창 델리게이트)가 받는다.
+        // SAFETY: 페이지 설정은 앱 델리게이트, 인쇄는 문서(창 델리게이트)가 받는다.
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
