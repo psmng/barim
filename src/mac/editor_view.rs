@@ -659,15 +659,12 @@ impl EditorView {
         iv.marked.replace(None);
         iv.highlighter.replace(None);
         iv.editor.replace(new_editor(buffer));
-        if iv.soft_wrap.get() {
-            let width = self.wrap_units();
-            iv.editor.borrow_mut().set_wrap_width(Some(width));
-        }
+        self.update_ruler_thickness();
+        self.set_wrap_width();
         if let Some(vi) = iv.vi.borrow_mut().as_mut() {
             *vi = Vi::new();
         }
         self.update_frame_size();
-        self.update_ruler_thickness();
         // 문서 맨 앞으로. scrollPoint(0,0)는 클립 뷰의 여백(줄 번호 폭)을 무시하고
         // 본문 왼쪽을 줄 번호 밑에 숨기므로, 여백을 반영하는 scrollRectToVisible을 쓴다.
         self.scrollRectToVisible(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0)));
@@ -700,12 +697,8 @@ impl EditorView {
     /// 글꼴·탭 너비가 바뀐 뒤 새 측정값으로 다시 그린다.
     pub fn apply_metrics(&self) {
         let iv = self.ivars();
-        // 보던 맨 윗줄을 지킨다 (커서를 따라가지 않는다).
-        let top_row = ((self.visibleRect().origin.y - PAD_Y) / iv.m().line_height)
-            .floor()
-            .max(0.0) as usize;
-        let at_top = self.visibleRect().origin.y <= 0.0;
-        let top_line = self.row_line(top_row).0;
+        // 보던 맨 위 화면 줄을 지킨다 (커서를 따라가지 않는다).
+        let top = self.top_anchor();
         let old = iv.m().char_width;
         iv.metrics.replace(fonts::current());
         let new = iv.m().char_width;
@@ -713,26 +706,63 @@ impl EditorView {
         iv.content_width
             .set(((width - 2.0 * PAD_X).max(0.0) / old * new + 2.0 * PAD_X).ceil());
         self.grow_width_for_caret_line();
-        if iv.soft_wrap.get() {
-            self.rewrap();
-        }
-        self.update_frame_size();
         self.update_ruler_thickness();
-        let y = if at_top {
-            0.0
-        } else {
-            PAD_Y + self.first_row_of(top_line) as f64 * iv.m().line_height
-        };
-        self.scroll_to_y(y);
+        self.set_wrap_width();
+        self.update_frame_size();
+        self.restore_top(top);
         self.refresh(false);
+    }
+
+    /// 맨 위 화면 줄이 시작하는 문서 위치 (맨 위까지 올라가 있으면 None).
+    /// 폭이나 글꼴이 바뀐 뒤 [`Self::restore_top`]으로 그 자리를 다시 맨 위에 둔다.
+    fn top_anchor(&self) -> Option<usize> {
+        let iv = self.ivars();
+        let y = self.visibleRect().origin.y;
+        if y <= 0.0 {
+            return None;
+        }
+        let row = ((y - PAD_Y) / iv.m().line_height).floor().max(0.0) as usize;
+        let (line, sub) = self.row_line(row);
+        let (start, text) = {
+            let editor = iv.editor.borrow();
+            let buffer = editor.buffer();
+            (buffer.line_start(line), buffer.line(line))
+        };
+        let rows = self.line_rows(&text);
+        Some(start + rows[sub.min(rows.len() - 1)].start)
+    }
+
+    fn restore_top(&self, anchor: Option<usize>) {
+        let y = anchor.map_or(0.0, |offset| {
+            let (line, start, text) = {
+                let editor = self.ivars().editor.borrow();
+                let buffer = editor.buffer();
+                let line = buffer.line_of_offset(offset.min(buffer.len()));
+                (line, buffer.line_start(line), buffer.line(line))
+            };
+            let rows = self.line_rows(&text);
+            let row = self.first_row_of(line) + row_of_byte(&rows, offset.saturating_sub(start));
+            PAD_Y + row as f64 * self.ivars().m().line_height
+        });
+        self.scroll_to_y(y);
     }
 
     /// 스크롤 뷰에서 본문이 보이는 폭 (줄 번호 제외).
     fn clip_width(&self) -> f64 {
-        self.enclosingScrollView()
-            .map_or(self.frame().size.width, |s| {
-                s.contentView().bounds().size.width
-            })
+        let Some(scroll) = self.enclosingScrollView() else {
+            return self.frame().size.width;
+        };
+        let clip = scroll.contentView().frame();
+        // 요즘 macOS는 클립 뷰가 줄 번호 눈금자 밑까지 깔린다 (bounds가 음수 x에서 시작).
+        // 눈금자에 가린 만큼 뺀다.
+        let covered = scroll
+            .verticalRulerView()
+            .filter(|_| scroll.rulersVisible())
+            .map_or(0.0, |ruler| {
+                let r = ruler.frame();
+                (r.origin.x + r.size.width - clip.origin.x).clamp(0.0, clip.size.width)
+            });
+        clip.size.width - covered
     }
 
     /// 자동 줄바꿈 폭(단위): 보이는 폭에 들어가는 칸 수.
@@ -775,7 +805,17 @@ impl EditorView {
     }
 
     /// 지금 폭으로 줄바꿈을 다시 센다 (꺼져 있으면 끈다).
+    /// 보던 맨 위 화면 줄은 그대로 둔다.
     fn rewrap(&self) {
+        let top = self.top_anchor();
+        self.set_wrap_width();
+        self.update_frame_size();
+        self.restore_top(top);
+        self.refresh(false);
+    }
+
+    /// 편집기의 줄바꿈 폭을 지금 설정과 보이는 폭에 맞춘다.
+    fn set_wrap_width(&self) {
         let iv = self.ivars();
         iv.wrap_pending.set(false);
         let width = iv.soft_wrap.get().then(|| self.wrap_units());
@@ -786,8 +826,6 @@ impl EditorView {
         if width.is_none() {
             self.grow_width_for_caret_line();
         }
-        self.update_frame_size();
-        self.refresh(false);
     }
 
     /// 공백 보기를 켜고 끈다.
@@ -856,6 +894,12 @@ impl EditorView {
         let thickness = (digits as f64 * iv.m().char_width + 2.0 * GUTTER_PAD).ceil();
         if thickness != ruler.ruleThickness() {
             ruler.setRuleThickness(thickness);
+            // 눈금자가 본문을 가리는 폭이 바뀌었으니 다시 접는다.
+            if iv.soft_wrap.get()
+                && iv.editor.borrow().wrap().map(Wrap::width) != Some(self.wrap_units())
+            {
+                self.rewrap();
+            }
         }
     }
 
@@ -1927,11 +1971,12 @@ pub(super) fn measure_width(text: &str, attributes: &CFDictionary<CFString, CFTy
 // ── vi 모드 ────────────────────────────────────────────
 
 /// vi가 쓰는 플랫폼 기능: 클립보드, 보이는 줄.
-struct ViewHost<'a> {
-    view: &'a EditorView,
+struct ViewHost {
+    /// 보이는 문서 줄. 편집기를 빌린 채로 vi가 물으므로 미리 센다.
+    visible: std::ops::Range<usize>,
 }
 
-impl vi::Host for ViewHost<'_> {
+impl vi::Host for ViewHost {
     fn clipboard(&mut self) -> Option<String> {
         // SAFETY: AppKit이 정의한 상수를 읽기만 한다.
         let kind = unsafe { NSPasteboardTypeString };
@@ -1945,8 +1990,15 @@ impl vi::Host for ViewHost<'_> {
     }
 
     fn visible_lines(&self) -> std::ops::Range<usize> {
-        let iv = self.view.ivars();
-        let rect = self.view.visibleRect();
+        self.visible.clone()
+    }
+}
+
+impl EditorView {
+    /// 화면에 다 보이는 문서 줄 (편집기를 빌리므로 편집 중에는 부르지 않는다).
+    fn visible_lines(&self) -> std::ops::Range<usize> {
+        let iv = self.ivars();
+        let rect = self.visibleRect();
         let lh = iv.m().line_height;
         let first = ((rect.origin.y - PAD_Y) / lh).ceil().max(0.0) as usize;
         let last = ((rect.origin.y + rect.size.height - PAD_Y) / lh)
@@ -1954,9 +2006,9 @@ impl vi::Host for ViewHost<'_> {
             .max(0.0) as usize;
         let last = last.max(first + 1);
         // 자동 줄바꿈이면 화면 줄을 문서 줄로 (반쯤 걸린 첫 줄은 다음 줄부터).
-        let (first_line, sub) = self.view.row_line(first);
+        let (first_line, sub) = self.row_line(first);
         let first_line = if sub > 0 { first_line + 1 } else { first_line };
-        let (last_line, _) = self.view.row_line(last.saturating_sub(1));
+        let (last_line, _) = self.row_line(last.saturating_sub(1));
         first_line..(last_line + 1).max(first_line + 1)
     }
 }
@@ -2095,8 +2147,9 @@ impl EditorView {
             return;
         };
         let mut effect = Effect::None;
+        let visible = self.visible_lines();
         self.apply_edit(true, false, |editor| {
-            let mut host = ViewHost { view: self };
+            let mut host = ViewHost { visible };
             effect = vi_mode::with_shared(|sh| {
                 let before = sh.options.clone();
                 let effect = vi.key(sh, editor, &mut host, key);
@@ -2166,7 +2219,7 @@ impl EditorView {
         let max = (self.frame().size.height - visible.size.height).max(0.0);
         let y = y.clamp(0.0, max);
         if let Some(clip) = self.enclosingScrollView().map(|s| s.contentView()) {
-            clip.scrollToPoint(NSPoint::new(visible.origin.x, y));
+            clip.scrollToPoint(NSPoint::new(clip.bounds().origin.x, y));
             if let Some(scroll) = self.enclosingScrollView() {
                 scroll.reflectScrolledClipView(&clip);
             }
