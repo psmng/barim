@@ -39,9 +39,21 @@ fn prepare_dirs(recovery: &Path) {
     let _ = unsafe { url.setResourceValue_forKey_error(Some(&yes), NSURLIsExcludedFromBackupKey) };
 }
 
-/// 이 프로세스의 문서 `id`의 복구 파일.
+thread_local! {
+    /// 이 실행의 이름표 (복구 폴더의 잠금). 켤 때 [`recover`]가 잡는다. 못 잡으면
+    /// 복구 파일을 남기지 않는다 (다른 실행이 주인 없는 것으로 보고 가져가지 않게).
+    static OWNER: std::cell::OnceCell<Option<session::Owner>> = const { std::cell::OnceCell::new() };
+}
+
+/// 이 실행의 문서 `id`의 복구 파일.
 pub fn recovery_file(id: u64) -> Option<PathBuf> {
-    Some(recovery_dir()?.join(session::recovery_name(std::process::id(), id)))
+    let dir = recovery_dir()?;
+    let name = OWNER.with(|o| {
+        o.get_or_init(|| session::Owner::claim(&dir).ok())
+            .as_ref()
+            .map(|owner| session::recovery_name(owner.name(), id))
+    })?;
+    Some(dir.join(name))
 }
 
 fn session_file() -> Option<PathBuf> {
@@ -54,12 +66,24 @@ pub fn recover(mtm: MainThreadMarker) -> usize {
         return 0;
     };
     prepare_dirs(&dir);
-    for temp in session::stale_temps(&dir, session::process_alive) {
+    // 내 이름표를 먼저 잡는다. 새 이름이라 아래 주인 없는 파일과 겹치지 않는다.
+    let _ = recovery_file(0);
+    let alive = |owner: &str| session::owner_alive(&dir, owner);
+    for temp in session::stale_temps(&dir, alive) {
         let _ = std::fs::remove_file(temp);
     }
+    // 다 읽어 둔 뒤에 문서를 만든다: 되살린 파일을 이 실행의 이름으로 옮길 때 아직
+    // 안 읽은 다른 파일을 덮어쓰지 않게.
+    let found: Vec<_> = session::orphans(&dir, alive)
+        .into_iter()
+        .map(|file| (session::read_recovery(&file), file))
+        .collect();
+    for lock in session::stale_locks(&dir, alive) {
+        let _ = std::fs::remove_file(lock);
+    }
     let mut count = 0;
-    for file in session::orphans(&dir, session::process_alive) {
-        let Ok(recovered) = session::read_recovery(&file) else {
+    for (recovered, file) in found {
+        let Ok(recovered) = recovered else {
             // 못 읽는 것은 켤 때마다 걸리지 않게 옆으로 치우되, 지우지는 않는다
             // (글이 들어 있을 수 있다).
             let mut bad = file.clone().into_os_string();
@@ -200,6 +224,8 @@ fn open_tab(
     if document::with_path(path).is_some() {
         return None;
     }
+    // 다시 켠 뒤라 북마크로 권한을 되찾아야 읽을 수 있다 (App Sandbox).
+    let path = &super::sandbox::access(path);
     let loaded = file::load(path, None, &CfCodec, &SnapshotMapper).ok()?;
     let doc = Document::new(mtm);
     match host {

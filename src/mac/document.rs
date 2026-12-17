@@ -31,6 +31,7 @@ use super::codec::CfCodec;
 use super::editor_view::EditorView;
 use super::line_numbers::LineNumberRuler;
 use super::mapper::SnapshotMapper;
+use super::sandbox::{self, ReplacementAside};
 use super::status_bar::{self, StatusBar};
 use super::vi_mode;
 use super::{prefs, recent_menu, restore};
@@ -552,7 +553,9 @@ impl Document {
         let editor = self.editor();
         let mut encoding = iv.encoding.get();
         loop {
-            let written = editor.with_editor(|e| file::save(&path, e.buffer(), encoding, &CfCodec));
+            let written = editor.with_editor(|e| {
+                file::save_with(&path, e.buffer(), encoding, &CfCodec, &ReplacementAside)
+            });
             match written {
                 Ok(()) => break,
                 Err(err) if file::is_unrepresentable(&err) => {
@@ -766,6 +769,8 @@ impl Document {
         self.editor().set_buffer(buffer);
         self.editor().mark_unsaved();
         if let Some(path) = &recovered.path {
+            // 샌드박스: 원래 파일에 다시 저장할 권한을 북마크로 되찾는다.
+            sandbox::access(path);
             self.editor().set_syntax(Syntax::for_path(path));
             // 꺼지기 전에 본 파일 상태와 비교해야, 그 뒤에 다른 프로그램이 쓴 것을 ⌘S가
             // 묻지 않고 덮어쓰지 않는다. 기록이 없으면 바뀐 것으로 본다.

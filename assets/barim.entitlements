@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- App Sandbox. 네트워크 권한(com.apple.security.network.*)은 주지 않는다: macOS가
+     barim의 모든 네트워크 연결을 막는다. 파일은 사용자가 열기·저장 창, 끌어다 놓기,
+     Finder로 고른 것만 읽고 쓰고, 다음에 다시 열 수 있게 앱 범위 북마크를 쓴다. -->
+<dict>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.apple.security.files.user-selected.read-write</key>
+	<true/>
+	<key>com.apple.security.files.bookmarks.app-scope</key>
+	<true/>
+</dict>
+</plist>

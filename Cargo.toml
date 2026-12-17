@@ -15,6 +15,7 @@ objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std", "NSString", "NSGeometry", "NSThread", "NSObject", "NSNotification", "NSArray",
     "NSURL", "NSAttributedString", "NSRange", "NSObjCRuntime", "NSUserDefaults", "NSTimer", "NSDate",
+    "NSData", "NSError", "NSFileManager", "NSPathUtilities",
 ] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std", "objc2-core-foundation", "objc2-core-graphics", "NSAccessibility", "NSAccessibilityConstants", "NSApplication", "NSResponder", "NSWindow", "NSView",

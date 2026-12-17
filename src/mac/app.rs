@@ -25,6 +25,7 @@ use super::codec::CfCodec;
 use super::document::{self, Document, alert};
 use super::find_panel::FindPanel;
 use super::mapper::SnapshotMapper;
+use super::sandbox;
 use super::{fonts, menu, prefs, recent_menu, restore, vi_mode};
 
 #[derive(Default)]
@@ -491,6 +492,8 @@ fn new_tab(mtm: MainThreadMarker) -> Retained<Document> {
 /// 파일을 연다. 이미 열려 있으면 그 탭으로 가고, 앞의 문서가 빈 새 문서면
 /// 그 자리에 연다. 아니면 새 탭.
 pub fn open_path(mtm: MainThreadMarker, path: &Path) {
+    // 최근 목록에서 고른 파일이면 남겨 둔 북마크로 권한을 되찾는다 (App Sandbox).
+    let path = &sandbox::access(path);
     let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if let Some(doc) = document::with_path(&absolute) {
         doc.show(None);

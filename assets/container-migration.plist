@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- 샌드박스를 켜기 전 판이 남긴 데이터(복구 파일, 세션, 최근 목록, 설정)를 처음
+     켤 때 macOS가 앱 컨테이너(~/Library/Containers/io.github.psmng.barim)로 옮긴다. -->
+<dict>
+	<key>Move</key>
+	<array>
+		<string>${ApplicationSupport}/barim</string>
+		<string>${Library}/Preferences/io.github.psmng.barim.plist</string>
+	</array>
+</dict>
+</plist>

@@ -14,22 +14,28 @@
 ## 보안과 개인정보
 
 barim은 네트워크를 쓰지 않는다. 업데이트 확인, 사용 통계, 충돌 보고, 원격 글꼴 같은 것이 없고,
-코드와 의존성(objc2 계열, bitflags, regex-lite)에 소켓이나 URL 요청이 한 줄도 없다. 직접 확인하려면:
+코드와 의존성(objc2 계열, bitflags, regex-lite)에 소켓이나 URL 요청이 한 줄도 없다.
+게다가 App Sandbox로 서명하면서 네트워크 권한을 주지 않아, 코드에 무엇이 들어오든 macOS가
+barim의 네트워크 연결을 막는다. 파일도 사용자가 열기·저장 창, 끌어다 놓기, Finder로 고른 것만
+읽고 쓸 수 있다. 직접 확인하려면:
 
 ```sh
 nm -u barim.app/Contents/MacOS/barim | grep -Ei 'socket|connect|getaddrinfo|nw_|CFNetwork|NSURLSession'   # 아무것도 안 나옴
 otool -L barim.app/Contents/MacOS/barim                                                                   # AppKit·Foundation·CoreText·CoreGraphics·CoreFoundation과 시스템 라이브러리뿐
 codesign -dv barim.app 2>&1 | grep flags                                                                   # runtime (hardened runtime)
+codesign -d --entitlements - barim.app                                                                     # app-sandbox, user-selected.read-write, bookmarks.app-scope뿐 (network 없음)
 ```
 
 - 복사한 글은 기본으로 이 Mac에만 둔다 (유니버설 클립보드로 iPhone 등에 넘어가지 않음).
   편집 > 다른 기기와 클립보드 공유를 켜면 넘어간다.
-- 저장하지 않은 글의 복구 파일, 세션, 최근 목록은 `~/Library/Application Support/barim`에
+- 저장하지 않은 글의 복구 파일, 세션, 최근 목록과 그 파일들의 북마크는 앱 컨테이너
+  (`~/Library/Containers/io.github.psmng.barim/Data/Library/Application Support/barim`)에
   나만 읽을 수 있게(폴더 700, 파일 600) 두고, 복구 폴더는 Time Machine 백업에서 뺀다.
-  저장하거나 닫으면 복구 파일은 지운다.
+  저장하거나 닫으면 복구 파일은 지운다. 샌드박스 전 판의 데이터는 처음 켤 때 macOS가 옮긴다.
 - 저장은 매번 다른 이름의 임시 파일을 새로 만들어(이미 있으면 따라가지 않음) 다 쓴 뒤 바꿔 단다.
   덮어쓰는 파일의 내용은 다 쓸 때까지 나만 읽을 수 있다.
-- FIFO나 장치 파일은 열지 않는다. 앱은 hardened runtime으로 서명되고 권한(entitlements)은 없다.
+- FIFO나 장치 파일은 열지 않는다. 앱은 hardened runtime과 App Sandbox로 서명된다.
+- 개인정보 매니페스트(`PrivacyInfo.xcprivacy`)에 추적 없음, 수집하는 데이터 없음을 적어 둔다.
 - 릴리스 zip에는 SHA-256과 GitHub 빌드 출처 증명이 붙는다:
   `shasum -a 256 -c barim-버전.zip.sha256`, `gh attestation verify barim-버전.zip --repo psmng/barim`.
 
@@ -88,7 +94,8 @@ VoiceOver로 글을 읽고 커서·선택을 따라갈 수 있다 (글 영역으
 [Releases](https://github.com/psmng/barim/releases)에서 `barim-버전.zip`을 받아 풀고 `barim.app`을 `/Applications`로 옮긴다
 (Apple Silicon과 Intel 겸용). Developer ID 서명이 없는 판이면 처음 열 때 macOS가 막는다:
 한 번 열어 본 뒤 시스템 설정 > 개인정보 보호 및 보안에서 "그래도 열기"를 누르면 된다.
-`barim --version`은 창을 띄우지 않고 버전만 찍는다.
+`barim --version`은 창을 띄우지 않고 버전만 찍는다. 터미널에서 파일을 열 때는 `open -a barim 파일`을 쓴다
+(샌드박스라 실행 파일에 경로만 넘기면 그 파일을 읽을 권한이 없다).
 
 ## 빌드
 
@@ -114,6 +121,21 @@ SIGN_IDENTITY="Developer ID Application: 이름 (팀ID)" NOTARY_PROFILE=barim-no
 
 `UNIVERSAL=1`을 주면 Intel Mac용까지 든 겸용 바이너리를 만든다
 (`rustup target add x86_64-apple-darwin` 필요).
+
+### Mac App Store
+
+Apple Developer Program 가입 뒤 Apple Distribution 인증서, Mac Installer Distribution 인증서,
+Mac App Store용 프로비저닝 프로파일(번들 ID `io.github.psmng.barim`)을 받고 App Store Connect에 앱을 만든다.
+
+```sh
+MAS=1 UNIVERSAL=1 TEAM_ID=팀ID \
+SIGN_IDENTITY="Apple Distribution: 이름 (팀ID)" \
+INSTALLER_IDENTITY="3rd Party Mac Developer Installer: 이름 (팀ID)" \
+PROVISION_PROFILE=~/Downloads/barim_MAS.provisionprofile scripts/bundle.sh
+```
+
+나온 `target/release/bundle/barim-버전.pkg`를 Transporter 앱으로 올린다. 올릴 때마다 `Cargo.toml` 버전을 올려야 한다
+(`CFBundleVersion`이 같으면 거절된다).
 
 ### CI와 릴리스
 

@@ -12,8 +12,17 @@
 #   NOTARY_KEY_FILE, NOTARY_KEY_ID, NOTARY_ISSUER
 #                   프로필 대신 App Store Connect API 키(.p8)로 공증 (CI에서 쓴다).
 #   UNIVERSAL=1     Apple Silicon + Intel 겸용 바이너리 (rustup target add x86_64-apple-darwin 필요).
+#   MAS=1           Mac App Store에 올릴 .pkg를 만든다 (zip과 공증 대신). 함께 줄 것:
+#                   SIGN_IDENTITY="Apple Distribution: 이름 (팀ID)",
+#                   INSTALLER_IDENTITY="3rd Party Mac Developer Installer: 이름 (팀ID)"
+#                   (Xcode에서는 "Mac Installer Distribution"이라 부르는 인증서),
+#                   PROVISION_PROFILE=Mac App Store용 프로비저닝 프로파일(.provisionprofile) 경로,
+#                   TEAM_ID=팀 ID. 올리기는 Transporter 앱이나 `xcrun altool --upload-package`.
 #
-# 결과: target/release/bundle/barim.app 와 배포용 barim-<버전>.zip
+# 앱은 늘 App Sandbox(assets/barim.entitlements)로 서명한다. 네트워크 권한이 없어
+# macOS가 barim의 모든 네트워크 연결을 막는다.
+#
+# 결과: target/release/bundle/barim.app 와 배포용 barim-<버전>.zip (MAS=1이면 barim-<버전>.pkg)
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -50,6 +59,8 @@ cp "$BIN" "$APP/Contents/MacOS/$NAME"
 sed "s/@VERSION@/$VERSION/g" assets/Info.plist > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp -R assets/ko.lproj "$APP/Contents/Resources/"
+# 개인정보 매니페스트(수집·추적 없음)와, 샌드박스 전 데이터를 컨테이너로 옮기는 목록.
+cp assets/PrivacyInfo.xcprivacy assets/container-migration.plist "$APP/Contents/Resources/"
 
 # 3) 아이콘: assets/icon.png(1024) → 크기별 PNG → icns (macOS 기본 도구 sips, iconutil)
 ICONSET=target/release/$NAME.iconset
@@ -70,13 +81,45 @@ rm -rf "$ICONSET"
 
 # 4) 서명. hardened runtime(--options runtime)은 ad-hoc에도 켠다: DYLD_INSERT_LIBRARIES 같은
 #    환경 변수로 다른 라이브러리를 끼워 넣거나, 디버거가 붙거나, 서명 안 된 코드를
-#    메모리에서 돌리는 것을 막는다. 권한(entitlements)은 하나도 주지 않는다.
+#    메모리에서 돌리는 것을 막는다. 권한은 App Sandbox와 사용자가 고른 파일 읽기·쓰기,
+#    그 북마크뿐이다 (assets/barim.entitlements).
+ENTITLEMENTS=assets/barim.entitlements
+if [ "${MAS:-}" = 1 ]; then
+    : "${PROVISION_PROFILE:?MAS=1에는 PROVISION_PROFILE이 필요합니다}"
+    : "${TEAM_ID:?MAS=1에는 TEAM_ID가 필요합니다}"
+    : "${INSTALLER_IDENTITY:?MAS=1에는 INSTALLER_IDENTITY가 필요합니다}"
+    if [ "$SIGN_IDENTITY" = "-" ]; then
+        echo "MAS=1에는 SIGN_IDENTITY(Apple Distribution)가 필요합니다" >&2
+        exit 1
+    fi
+    BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")
+    # App Store 서명에는 앱 ID와 팀 ID가 권한에 들어가야 한다 (프로파일과 같아야 함).
+    ENTITLEMENTS=target/release/mas.entitlements
+    cp assets/barim.entitlements "$ENTITLEMENTS"
+    /usr/libexec/PlistBuddy \
+        -c "Add :com.apple.application-identifier string $TEAM_ID.$BUNDLE_ID" \
+        -c "Add :com.apple.developer.team-identifier string $TEAM_ID" \
+        "$ENTITLEMENTS"
+    cp "$PROVISION_PROFILE" "$APP/Contents/embedded.provisionprofile"
+fi
+# 내려받은 파일의 격리 표시(com.apple.quarantine) 같은 확장 속성이 남으면 App Store가 거절한다.
+xattr -cr "$APP"
 if [ "$SIGN_IDENTITY" = "-" ]; then
-    codesign --force --options runtime --sign - "$APP"
+    codesign --force --options runtime --entitlements "$ENTITLEMENTS" --sign - "$APP"
 else
-    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP"
+    codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" \
+        --sign "$SIGN_IDENTITY" "$APP"
 fi
 codesign --verify --strict "$APP"
+
+if [ "${MAS:-}" = 1 ]; then
+    PKG="$OUT/$NAME-$VERSION.pkg"
+    rm -f "$PKG"
+    productbuild --component "$APP" /Applications --sign "$INSTALLER_IDENTITY" "$PKG"
+    (cd "$OUT" && shasum -a 256 "$NAME-$VERSION.pkg" > "$NAME-$VERSION.pkg.sha256")
+    echo "만듦: $APP, $PKG (Transporter로 App Store Connect에 올린다)"
+    exit 0
+fi
 
 # 5) 배포용 zip (Finder의 "압축"과 같은 형식)
 ZIP="$OUT/$NAME-$VERSION.zip"

@@ -217,6 +217,40 @@ pub use super::encoding::is_unrepresentable;
 /// UTF-8은 버퍼 조각을 그대로 쓰고, 다른 인코딩은 조금씩 바꿔 쓴다. 인코딩에 없는
 /// 글자가 있으면 원래 파일은 그대로 두고 오류 ([`is_unrepresentable`]).
 pub fn save(path: &Path, buffer: &Buffer, encoding: Encoding, codec: &dyn Codec) -> io::Result<()> {
+    save_with(path, buffer, encoding, codec, &NoAside)
+}
+
+/// 같은 폴더에 임시 파일을 만들 수 없을 때(App Sandbox: 사용자가 고른 파일 하나만
+/// 쓸 수 있다) 임시 파일을 둘 곳과 바꿔 다는 방법. 플랫폼이 준다.
+pub trait SaveAside {
+    /// `target`과 같은 볼륨에 있고 앱이 쓸 수 있는 빈 폴더. 없으면 None.
+    fn temp_dir(&self, target: &Path) -> Option<PathBuf>;
+    /// 다 쓴 `tmp`로 `target`을 바꿔 단다 (`target`이 아직 없을 수도 있다).
+    fn replace(&self, tmp: &Path, target: &Path) -> io::Result<()>;
+}
+
+/// 다른 곳을 쓰지 않는다 (같은 폴더에 못 만들면 오류).
+pub struct NoAside;
+
+impl SaveAside for NoAside {
+    fn temp_dir(&self, _target: &Path) -> Option<PathBuf> {
+        None
+    }
+
+    fn replace(&self, tmp: &Path, target: &Path) -> io::Result<()> {
+        fs::rename(tmp, target)
+    }
+}
+
+/// [`save`]와 같되, 같은 폴더에 임시 파일을 만들 권한이 없으면 `aside`가 주는 폴더에
+/// 쓰고 `aside`로 바꿔 단다.
+pub fn save_with(
+    path: &Path,
+    buffer: &Buffer,
+    encoding: Encoding,
+    codec: &dyn Codec,
+    aside: &dyn SaveAside,
+) -> io::Result<()> {
     let target = resolve_symlink(path);
     let dir = target
         .parent()
@@ -226,7 +260,23 @@ pub fn save(path: &Path, buffer: &Buffer, encoding: Encoding, codec: &dyn Codec)
         .file_name()
         .ok_or_else(|| io::Error::other("파일 이름이 없음"))?;
     let original = fs::metadata(&target).ok();
-    let (mut file, tmp) = create_temp(dir, &name.to_string_lossy(), original.is_some())?;
+    let name = name.to_string_lossy();
+    let (mut file, tmp, aside_dir) = match create_temp(dir, &name, original.is_some()) {
+        Ok((file, tmp)) => (file, tmp, None),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            let Some(other) = aside.temp_dir(&target) else {
+                return Err(err);
+            };
+            match create_temp(&other, &name, original.is_some()) {
+                Ok((file, tmp)) => (file, tmp, Some(other)),
+                Err(err) => {
+                    let _ = fs::remove_dir(&other);
+                    return Err(err);
+                }
+            }
+        }
+        Err(err) => return Err(err),
+    };
 
     let result = (|| {
         match encoding {
@@ -248,10 +298,16 @@ pub fn save(path: &Path, buffer: &Buffer, encoding: Encoding, codec: &dyn Codec)
             file.set_permissions(meta.permissions())?;
         }
         drop(file);
-        fs::rename(&tmp, &target)
+        match aside_dir {
+            Some(_) => aside.replace(&tmp, &target),
+            None => fs::rename(&tmp, &target),
+        }
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
+    }
+    if let Some(other) = aside_dir {
+        let _ = fs::remove_dir(&other);
     }
     result
 }
@@ -286,8 +342,12 @@ fn create_temp(dir: &Path, name: &str, private: bool) -> io::Result<(File, PathB
     Err(last.unwrap_or_else(|| io::Error::other("임시 파일을 만들 수 없음")))
 }
 
-/// 임시 파일 이름에 붙일, 미리 짐작하기 어려운 값. 시각, 프로세스 번호, 횟수와
+/// 임시 파일 이름 등에 붙일, 미리 짐작하기 어려운 값. 시각, 프로세스 번호, 횟수와
 /// 표준 라이브러리의 무작위 해시 키를 섞는다 (난수 crate를 넣지 않으려고).
+pub(crate) fn random_u64() -> u64 {
+    temp_token(0)
+}
+
 fn temp_token(attempt: u32) -> u64 {
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -545,6 +605,49 @@ mod tests {
             .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(load(&dir, None, &FakeCodec, &NoMapper).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 같은 폴더에 쓸 수 없으면 (샌드박스) 다른 폴더에 쓰고 바꿔 단다.
+    #[cfg(unix)]
+    #[test]
+    fn save_uses_aside_dir_when_folder_is_not_writable() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Aside(PathBuf);
+        impl SaveAside for Aside {
+            fn temp_dir(&self, _target: &Path) -> Option<PathBuf> {
+                let dir = self.0.join("r");
+                fs::create_dir(&dir).ok()?;
+                Some(dir)
+            }
+            fn replace(&self, tmp: &Path, target: &Path) -> io::Result<()> {
+                // 잠긴 폴더 안의 파일 자체에는 쓸 수 있으니 내용만 옮겨 쓴다 (시험용).
+                fs::write(target, fs::read(tmp)?)?;
+                fs::remove_file(tmp)
+            }
+        }
+        let dir = temp_dir("aside");
+        let locked = dir.join("locked");
+        fs::create_dir(&locked).unwrap();
+        let path = locked.join("a.txt");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        let buffer = Buffer::from_bytes(b"new".to_vec());
+        let denied = save(&path, &buffer, Encoding::Utf8, &FakeCodec);
+        // root로 돌면 권한이 무시되므로 그때는 건너뛴다.
+        if denied.is_err() {
+            save_with(
+                &path,
+                &buffer,
+                Encoding::Utf8,
+                &FakeCodec,
+                &Aside(dir.clone()),
+            )
+            .unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+            assert!(!dir.join("r").exists());
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 
