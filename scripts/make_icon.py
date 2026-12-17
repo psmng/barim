@@ -2,9 +2,8 @@
 """barim 앱 아이콘: 검은 판에 바탕체 "바림"과 옥색 밑줄 커서 (1024×1024 PNG). Pillow 필요.
 
 글씨는 이름처럼 흰색에서 옥색으로 바림(번지듯 옅어짐)된다.
-쓰는 법: python3 scripts/make_icon.py 명조.ttf 고정폭.ttf assets/icon.png
-글꼴은 저장소에 넣지 않는다. 지금 아이콘은 Google Fonts의
-나눔명조 ExtraBold와 JetBrains Mono(가변 글꼴 기본 굵기)로 만들었다 (둘 다 OFL).
+쓰는 법: python3 scripts/make_icon.py 글꼴.ttf assets/icon.png
+글꼴은 저장소에 넣지 않는다 (지금 아이콘은 Google Fonts의 나눔명조 ExtraBold, OFL).
 """
 import sys
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -28,7 +27,7 @@ def gradient(w, h, a, b, horizontal):
     return strip.resize((w, h))
 
 
-def main(serif_path, mono_path, out_path, text="바림"):
+def main(font_path, out_path, text="바림"):
     img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
     body = (sc(100), sc(100), sc(924), sc(924))
     radius = sc(185)
@@ -49,14 +48,14 @@ def main(serif_path, mono_path, out_path, text="바림"):
     td = ImageDraw.Draw(Image.new("L", (8, 8)))
     size = sc(300)
     for _ in range(4):
-        font = ImageFont.truetype(serif_path, size)
+        font = ImageFont.truetype(font_path, size)
         box = td.textbbox((0, 0), text, font=font)
         w, h = box[2] - box[0], box[3] - box[1]
         size = int(size * min(sc(560) / w, sc(340) / h))
-    font = ImageFont.truetype(serif_path, size)
+    font = ImageFont.truetype(font_path, size)
     box = td.textbbox((0, 0), text, font=font)
     w, h = box[2] - box[0], box[3] - box[1]
-    x, cy = (S - w) // 2 - sc(30), sc(500)  # 커서 자리만큼 왼쪽으로
+    x, cy = (S - w) // 2 - sc(30), sc(512)  # 커서 자리만큼 왼쪽으로
     tm = Image.new("L", (S, S), 0)
     ImageDraw.Draw(tm).text((x - box[0], cy - h // 2 - box[1]), text, font=font, fill=255)
     plate.paste(gradient(S, S, (245, 244, 238, 255), (120, 220, 200, 255), True), (0, 0), tm)
@@ -65,13 +64,9 @@ def main(serif_path, mono_path, out_path, text="바림"):
     cx = x + w + sc(24)
     d.rectangle((cx, cy + h // 2 - sc(26), cx + sc(90), cy + h // 2), fill=(54, 190, 170, 255))
 
-    # 아래 상태 줄
-    mono = ImageFont.truetype(mono_path, sc(44))
-    d.text((S // 2, sc(800)), "plain text · utf-8", font=mono, fill=(96, 100, 108, 255), anchor="mm")
-
     img.paste(plate, (0, 0), mask)
     img.resize((1024, 1024), Image.LANCZOS).save(out_path)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2], sys.argv[3])
+    main(sys.argv[1], sys.argv[2])

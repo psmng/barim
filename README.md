@@ -106,5 +106,5 @@ SIGN_IDENTITY="Developer ID Application: 이름 (팀ID)" NOTARY_PROFILE=barim-no
 
 `assets/icon.png`(1024×1024)가 원본이고 번들을 만들 때 icns로 바뀐다.
 검은 판에 바탕체로 "바림"을 쓰고 옥색 밑줄 커서를 붙인 모양이고, 글씨는 흰색에서 옥색으로 바림된다.
-`scripts/make_icon.py 명조.ttf 고정폭.ttf assets/icon.png`로 다시 만들 수 있다
-(Pillow 필요, 글꼴은 Google Fonts의 나눔명조 ExtraBold와 JetBrains Mono, 둘 다 OFL).
+`scripts/make_icon.py 글꼴.ttf assets/icon.png`로 다시 만들 수 있다
+(Pillow 필요, 글꼴은 Google Fonts의 나눔명조 ExtraBold, OFL).
