@@ -1582,25 +1582,52 @@ impl EditorView {
             let line = buffer.line_of_offset(offset);
             (line, offset - buffer.line_start(line))
         };
-        let text = iv.editor.borrow().buffer().line(line);
+        let (text, rows) = self.line_for_layout(line);
         let byte = byte.min(text.len());
-        let rows = self.line_rows(line, &text);
         let sub = row_of_byte(&rows, byte);
         let r = rows[sub].clone();
         let row_text = &text[r.clone()];
         let local = byte - r.start;
         let (display, ct_line) = self.layout_row(row_text, None);
-        let x0 = x_at(&ct_line, display.utf16_at(local));
-        let end = barim::text::layout::clusters(row_text)
-            .find(|c| c.0 == local)
-            .map(|c| c.1);
-        let width = match end {
-            Some(end) => x_at(&ct_line, display.utf16_at(end)) - x0,
-            None => iv.m().char_width,
+        // 묶음(조합형 한글, 이모지) 가운데를 받으면 그 묶음 전체.
+        let cluster = barim::text::layout::clusters(row_text).find(|c| c.0 <= local && local < c.1);
+        let (x0, width) = match cluster {
+            Some(c) => {
+                let x0 = x_at(&ct_line, display.utf16_at(c.0));
+                (x0, x_at(&ct_line, display.utf16_at(c.1)) - x0)
+            }
+            None => (x_at(&ct_line, display.utf16_at(local)), iv.m().char_width),
         };
         let lh = iv.m().line_height;
         let y = PAD_Y + (self.first_row_of(line) + sub) as f64 * lh;
         NSRect::new(NSPoint::new(PAD_X + x0, y), NSSize::new(width.max(1.0), lh))
+    }
+
+    /// 위치 계산에 쓸 줄 글자와 화면 줄 구간. 자동 줄바꿈이 꺼져 있으면 그리는
+    /// 앞부분([`MAX_DRAW_CHARS`]자)만 읽는다: 수십 MB짜리 한 줄을 통째로 복사하지 않게
+    /// (그 뒤는 화면에 그리지 않으므로 위치도 없다).
+    fn line_for_layout(&self, line: usize) -> (String, Vec<std::ops::Range<usize>>) {
+        let (text, wrapped) = {
+            let editor = self.ivars().editor.borrow();
+            let buffer = editor.buffer();
+            let range = buffer.line_range(line);
+            if editor.wrap().is_some() {
+                (buffer.slice(range), true)
+            } else {
+                let mut end = range.end.min(range.start + MAX_DRAW_CHARS * 4 + 64);
+                while end > range.start && !buffer.is_char_boundary(end) {
+                    end -= 1;
+                }
+                (buffer.slice(range.start..end), false)
+            }
+        };
+        if wrapped {
+            let rows = self.line_rows(line, &text);
+            return (text, rows);
+        }
+        #[allow(clippy::single_range_in_vec_init)] // 화면 줄 하나 = 읽은 앞부분 전체
+        let whole = vec![0..text.len()];
+        (text, whole)
     }
 
     /// 앞 글자의 시작 (문서 처음이면 None).
@@ -1686,8 +1713,7 @@ impl EditorView {
         let iv = self.ivars();
         let row = ((point.y - PAD_Y) / iv.m().line_height).floor().max(0.0) as usize;
         let (line, sub) = self.row_line(row.min(self.row_total().saturating_sub(1)));
-        let text = iv.editor.borrow().buffer().line(line);
-        let rows = self.line_rows(line, &text);
+        let (text, rows) = self.line_for_layout(line);
         let r = rows[sub.min(rows.len() - 1)].clone();
         let (display, ct_line) = self.layout_row(&text[r.clone()], None);
         // SAFETY: 유효한 줄.
