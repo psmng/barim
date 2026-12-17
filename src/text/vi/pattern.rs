@@ -189,6 +189,17 @@ pub fn translate(pattern: &str) -> Translated {
             None => {}
         }
     }
+    // `\<a\|b\>`처럼 고르기가 있으면 경계가 전체에 걸리므로 \b로 둔다 (영문만 맞는다).
+    let alternation =
+        pattern.contains("\\|") || (very_magic_used(pattern) && pattern.contains('|'));
+    if alternation && word_start {
+        out.insert_str(0, "\\b");
+        word_start = false;
+    }
+    if alternation && word_end {
+        out.push_str("\\b");
+        word_end = false;
+    }
     let literal = literal.filter(|l| !l.is_empty() && !very_magic_used(pattern));
     Translated {
         regex: out,

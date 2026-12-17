@@ -854,8 +854,13 @@ impl Vi {
         sh.substitute = Some((pat.to_string(), rep.to_string()));
         let buf = ed.buffer();
         // 파일 끝 줄바꿈 뒤의 빈 "줄"은 vim처럼 줄로 치지 않는다.
+        // (그 줄 하나만 고른 경우는 그대로: 커서가 그 빈 줄에 있을 때.)
         let last = last_real_line(buf);
-        let range = (range.0.min(last), range.1.min(last));
+        let range = if range.0 < range.1 {
+            (range.0.min(last), range.1.min(last))
+        } else {
+            range
+        };
         // 시작은 줄 끝까지, 끝은 줄바꿈까지 (`\n`으로 줄을 합칠 수 있게).
         let starts = buf.line_start(range.0)..content(buf, range.1).end;
         let end_limit = if range.1 < last_line(buf) {
@@ -1526,35 +1531,23 @@ impl Vi {
         let mut at = from;
         let mut wrapped = false;
         for _ in 0..count {
-            let first = None::<usize>;
-            let mut probe = at;
-            let mut first = first;
-            loop {
-                let m = if forward {
-                    searcher
-                        .searcher
-                        .find_next(buf, char_end(buf, probe).min(buf.len()))
-                } else {
-                    searcher.searcher.find_prev_start(buf, probe)
-                };
-                let Some(m) = m else {
-                    self.notify(format!("찾을 수 없음: {}", s.pattern), true);
-                    return None;
-                };
-                if (forward && m.start <= probe) || (!forward && m.start >= probe) {
-                    wrapped = true;
-                }
-                if searcher.accepts(buf, &m) {
-                    at = m.start;
-                    break;
-                }
-                if first == Some(m.start) {
-                    self.notify(format!("찾을 수 없음: {}", s.pattern), true);
-                    return None;
-                }
-                first.get_or_insert(m.start);
-                probe = m.start;
+            // `\<` `\>` 조건은 찾는 동안 함께 본다 (한 번만 훑는다).
+            let accept = |m: &Range<usize>| searcher.accepts(buf, m);
+            let m = if forward {
+                searcher
+                    .searcher
+                    .find_next_by(buf, char_end(buf, at).min(buf.len()), accept)
+            } else {
+                searcher.searcher.find_prev_start_by(buf, at, accept)
+            };
+            let Some(m) = m else {
+                self.notify(format!("찾을 수 없음: {}", s.pattern), true);
+                return None;
+            };
+            if (forward && m.start <= at) || (!forward && m.start >= at) {
+                wrapped = true;
             }
+            at = m.start;
         }
         if wrapped {
             let text = if forward {
@@ -2607,39 +2600,59 @@ struct VimSearch {
 }
 
 impl VimSearch {
-    /// 일치가 `\<` `\>` 조건에 맞는지 (한글 등 영문 아닌 낱말도).
+    /// 일치가 `\<` `\>` 조건에 맞는지. 한글 등 영문 아닌 낱말도, 글자 종류가 바뀌는
+    /// 곳(`foo는`의 foo 뒤)도 낱말 경계로 본다 (vim과 같음).
     fn accepts(&self, buf: &crate::text::Buffer, m: &Range<usize>) -> bool {
-        let word = |c: char| c.is_alphanumeric() || c == '_';
-        let (before, first, last, after) = around(buf, m);
-        (!self.word_start || (!before.is_some_and(word) && first.is_some_and(word)))
-            && (!self.word_end || (!after.is_some_and(word) && last.is_some_and(word)))
+        let edge = |outside: Option<char>, inside: Option<char>| match (outside, inside) {
+            (_, None) => false,
+            (None, Some(a)) => is_word(a),
+            (Some(b), Some(a)) => {
+                is_word(a) && (!is_word(b) || text::class_of(b, false) != text::class_of(a, false))
+            }
+        };
+        (!self.word_start || edge(char_before(buf, m.start), char_at(buf, m.start)))
+            && (!self.word_end || edge(char_at(buf, m.end), char_before(buf, m.end)))
     }
 }
 
-/// 일치 앞 글자, 첫 글자, 끝 글자, 뒤 글자.
-fn around(
-    buf: &crate::text::Buffer,
-    m: &Range<usize>,
-) -> (Option<char>, Option<char>, Option<char>, Option<char>) {
-    let back = |at: usize| {
-        (at > 0)
-            .then(|| {
-                buf.slice(clamp_boundary(buf, at.saturating_sub(4))..at)
-                    .chars()
-                    .next_back()
-            })
-            .flatten()
-    };
-    let fwd = |at: usize| {
-        let end = clamp_boundary(buf, (at + 4).min(buf.len())).max(at);
-        buf.slice(at..end).chars().next()
-    };
-    let (first, last) = if m.is_empty() {
-        (None, None)
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// `at` 앞 글자 (바이트로 읽어 글자열을 만들지 않는다).
+fn char_before(buf: &crate::text::Buffer, at: usize) -> Option<char> {
+    let at = at.min(buf.len());
+    if at == 0 {
+        return None;
+    }
+    // 바로 앞 글자 하나의 시작까지만 (UTF-8 글자는 4바이트 이하).
+    let from = clamp_boundary(buf, at - 1);
+    decode(buf, from..at, true)
+}
+
+/// `at`의 글자.
+fn char_at(buf: &crate::text::Buffer, at: usize) -> Option<char> {
+    let at = at.min(buf.len());
+    let mut end = (at + 4).min(buf.len());
+    while end > at && !buf.is_char_boundary(end) {
+        end -= 1;
+    }
+    decode(buf, at..end, false)
+}
+
+fn decode(buf: &crate::text::Buffer, r: Range<usize>, last: bool) -> Option<char> {
+    let mut bytes = [0u8; 4];
+    let mut n = 0;
+    for b in buf.bytes_in(r).take(4) {
+        bytes[n] = b;
+        n += 1;
+    }
+    let t = std::str::from_utf8(&bytes[..n]).ok()?;
+    if last {
+        t.chars().next_back()
     } else {
-        (fwd(m.start), back(m.end))
-    };
-    (back(m.start), first, last, fwd(m.end))
+        t.chars().next()
+    }
 }
 
 /// vim 패턴으로 찾기를 만든다 (`ignorecase`·`smartcase`, `\c` `\C` 반영).

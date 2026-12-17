@@ -670,6 +670,18 @@ fn fuzz_keys() {
         "foo\nbar\nfoo\n",
     ];
     let alphabet: Vec<&str> = vec![
+        "Fa",
+        "t한",
+        ":%s/\\n/ /<CR>",
+        ":%s/\\<a\\>/x/g<CR>",
+        "/\\<한<CR>",
+        ":%ㄴ/a/b/<CR>",
+        ":%s/\\s*$//<CR>",
+        "/\\<x*<CR>",
+        "/x*\\><CR>",
+        "?\\<\\><CR>",
+        ":s/\\<\\d*/#/g<CR>",
+        "/\\<a\\|b\\><CR>",
         "h",
         "j",
         "k",
@@ -783,7 +795,7 @@ fn fuzz_keys() {
         "é",
         "한",
     ];
-    let mut seed: u64 = 0x0bad_cafe_f00d_1337;
+    let mut seed: u64 = 0x5eed_1234_abcd_0042;
     let mut rnd = |n: usize| {
         seed ^= seed << 13;
         seed ^= seed >> 7;
@@ -965,6 +977,33 @@ fn substitute_lines_words_and_korean_keys() {
 }
 
 #[test]
+fn empty_matches_with_word_edges_do_not_hang() {
+    // 빈 일치 + \< \> (전에는 끝없이 돌았다)
+    for p in [r"\<x*", r"\<\>", r"x*\>", r"\<\d*"] {
+        let mut t = T::new("foo bar");
+        t.feed("l");
+        t.feed(&format!("/{p}<CR>"));
+        t.feed("n");
+        t.feed("N");
+    }
+    let mut t = T::new("foo bar");
+    t.feed(r"l/\<x*<CR>");
+    assert_eq!(t.cur(), 4);
+    // 글자 종류가 바뀌는 곳도 낱말 경계 (foo는)
+    let mut t = T::new("xfoo foo는");
+    t.feed(r"/\<foo\><CR>");
+    assert_eq!(t.cur(), 5);
+    // 고르기와 함께면 \b 로
+    let mut t = T::new("xx ab");
+    t.feed(r"/\<a\|b\><CR>");
+    assert_eq!(t.cur(), 3);
+    // 마지막 빈 줄에서 :s 는 윗줄을 바꾸지 않는다
+    let mut t = T::new("x\nx\n");
+    t.feed("G:s/x/y/<CR>");
+    assert_eq!(t.text(), "x\nx\n");
+}
+
+#[test]
 fn vim_patterns_in_search() {
     let mut t = T::new("foo12 bar foo7\nend");
     t.feed(r"/foo\d\+<CR>");
@@ -996,4 +1035,13 @@ fn find_char_from_line_end_cursor() {
     let mut t = T::new("foo");
     t.ed.set_selections(&[(3, 3), (3, 3)], 0);
     t.feed("tx");
+}
+
+#[test]
+fn empty_match_search_over_large_text_is_bounded() {
+    // 빈 일치만 있고 받아들일 곳이 없는 경우도 한 번 훑고 끝난다
+    let mut t = T::new(&" ".repeat(2_000_000));
+    let start = std::time::Instant::now();
+    t.feed(r"/x*\><CR>");
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }

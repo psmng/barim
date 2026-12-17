@@ -159,30 +159,41 @@ impl Searcher {
     /// `from` 뒤의 첫 일치. 없으면 문서 처음부터 다시 찾는다.
     /// 정규식의 빈 일치가 바로 `from`에 있으면 건너뛴다 (같은 자리를 되풀이하지 않게).
     pub fn find_next(&self, buffer: &Buffer, from: usize) -> Option<Range<usize>> {
-        let from = from.min(buffer.len());
+        self.find_next_by(buffer, from, |_| true)
+    }
+
+    /// [`Searcher::find_next`]와 같되 `accept`가 true인 일치만 (한 번 훑으며 고른다).
+    pub fn find_next_by(
+        &self,
+        buffer: &Buffer,
+        from: usize,
+        mut accept: impl FnMut(&Range<usize>) -> bool,
+    ) -> Option<Range<usize>> {
+        let len = buffer.len();
+        let from = from.min(len);
         if self.is_regex() {
-            let found = self
-                .first_regex(buffer, from..buffer.len() + 1, buffer.len())
-                .filter(|m| !(m.is_empty() && m.start == from));
-            return found
-                .or_else(|| {
-                    let next = next_boundary(buffer, from);
-                    self.first_regex(buffer, next..buffer.len() + 1, buffer.len())
-                        .filter(|_| next > from)
-                })
-                .or_else(|| self.first_regex(buffer, 0..from, buffer.len()));
+            let ahead = self.first_regex_by(buffer, from..len + 1, len, &mut |m| {
+                !(m.is_empty() && m.start == from) && accept(m)
+            });
+            return ahead.or_else(|| self.first_regex_by(buffer, 0..from, len, &mut accept));
         }
-        self.first_in(buffer, from..buffer.len())
-            .or_else(|| self.first_in(buffer, 0..(from + self.needle_len() - 1).min(buffer.len())))
+        let ahead = self.first_in_by(buffer, from..len, &mut accept);
+        ahead.or_else(|| {
+            self.first_in_by(
+                buffer,
+                0..(from + self.needle_len() - 1).min(len),
+                &mut accept,
+            )
+        })
     }
 
     /// `before` 앞에서 끝나는 마지막 일치. 없으면 문서 끝에서부터 다시 찾는다.
     pub fn find_prev(&self, buffer: &Buffer, before: usize) -> Option<Range<usize>> {
         let before = before.min(buffer.len());
         if self.is_regex() {
-            return self
-                .last_regex(buffer, 0..before, before)
-                .or_else(|| self.last_regex(buffer, 0..buffer.len() + 1, buffer.len()));
+            let len = buffer.len();
+            let behind = self.last_regex_by(buffer, 0..before, before, &mut |_| true);
+            return behind.or_else(|| self.last_regex_by(buffer, 0..len + 1, len, &mut |_| true));
         }
         self.last_in(buffer, 0..before).or_else(|| {
             self.last_in(
@@ -195,13 +206,25 @@ impl Searcher {
     /// `pos`보다 앞에서 시작하는 마지막 일치 (끝은 `pos`를 넘어도 된다).
     /// 없으면 문서 끝에서부터 다시 찾는다 (vi의 `?`·`N`).
     pub fn find_prev_start(&self, buffer: &Buffer, pos: usize) -> Option<Range<usize>> {
-        let pos = pos.min(buffer.len());
+        self.find_prev_start_by(buffer, pos, |_| true)
+    }
+
+    /// [`Searcher::find_prev_start`]와 같되 `accept`가 true인 일치만.
+    pub fn find_prev_start_by(
+        &self,
+        buffer: &Buffer,
+        pos: usize,
+        mut accept: impl FnMut(&Range<usize>) -> bool,
+    ) -> Option<Range<usize>> {
+        let len = buffer.len();
+        let pos = pos.min(len);
         if self.is_regex() {
-            return self
-                .last_regex(buffer, 0..pos, buffer.len())
-                .or_else(|| self.last_regex(buffer, 0..buffer.len() + 1, buffer.len()));
+            let behind = self.last_regex_by(buffer, 0..pos, len, &mut accept);
+            return behind.or_else(|| self.last_regex_by(buffer, 0..len + 1, len, &mut accept));
         }
-        self.find_prev(buffer, (pos + self.needle_len() - 1).min(buffer.len()))
+        let end = (pos + self.needle_len() - 1).min(len);
+        let behind = self.last_in_by(buffer, 0..end, &mut accept);
+        behind.or_else(|| self.last_in_by(buffer, 0..len, &mut accept))
     }
 
     pub fn find_all(&self, buffer: &Buffer) -> Vec<Range<usize>> {
@@ -306,15 +329,6 @@ impl Searcher {
         }
     }
 
-    fn first_in(&self, buffer: &Buffer, range: Range<usize>) -> Option<Range<usize>> {
-        let mut found = None;
-        self.scan(buffer, range, |m| {
-            found = Some(m);
-            false
-        });
-        found
-    }
-
     fn last_in(&self, buffer: &Buffer, range: Range<usize>) -> Option<Range<usize>> {
         let mut found = None;
         self.scan(buffer, range, |m| {
@@ -324,29 +338,67 @@ impl Searcher {
         found
     }
 
-    /// 시작이 `starts` 안이고 끝이 `end_limit`을 넘지 않는 첫 정규식 일치.
-    fn first_regex(
+    fn first_in_by(
         &self,
         buffer: &Buffer,
-        starts: Range<usize>,
-        end_limit: usize,
+        range: Range<usize>,
+        accept: &mut dyn FnMut(&Range<usize>) -> bool,
     ) -> Option<Range<usize>> {
-        let re = self.regex.as_ref()?;
         let mut found = None;
-        regex_scan(re, buffer, starts, end_limit, |_, m, _| {
-            found = Some(m);
-            false
+        self.scan(buffer, range, |m| {
+            if accept(&m) {
+                found = Some(m);
+                return false;
+            }
+            true
         });
         found
     }
 
-    /// 시작이 `starts` 안이고 끝이 `end_limit`을 넘지 않는 마지막 정규식 일치.
-    /// 뒤에서부터 덩어리씩 본다 (문서 끝 근처에서 처음부터 훑지 않게).
-    fn last_regex(
+    fn last_in_by(
+        &self,
+        buffer: &Buffer,
+        range: Range<usize>,
+        accept: &mut dyn FnMut(&Range<usize>) -> bool,
+    ) -> Option<Range<usize>> {
+        let mut found = None;
+        self.scan(buffer, range, |m| {
+            if accept(&m) {
+                found = Some(m);
+            }
+            true
+        });
+        found
+    }
+
+    /// 시작이 `starts` 안이고 끝이 `end_limit`을 넘지 않는 첫 정규식 일치 (`accept`인 것).
+    fn first_regex_by(
         &self,
         buffer: &Buffer,
         starts: Range<usize>,
         end_limit: usize,
+        accept: &mut dyn FnMut(&Range<usize>) -> bool,
+    ) -> Option<Range<usize>> {
+        let re = self.regex.as_ref()?;
+        let mut found = None;
+        regex_scan(re, buffer, starts, end_limit, |_, m, _| {
+            if accept(&m) {
+                found = Some(m);
+                return false;
+            }
+            true
+        });
+        found
+    }
+
+    /// 시작이 `starts` 안이고 끝이 `end_limit`을 넘지 않는 마지막 정규식 일치 (`accept`인 것).
+    /// 뒤에서부터 덩어리씩 본다 (문서 끝 근처에서 처음부터 훑지 않게).
+    fn last_regex_by(
+        &self,
+        buffer: &Buffer,
+        starts: Range<usize>,
+        end_limit: usize,
+        accept: &mut dyn FnMut(&Range<usize>) -> bool,
     ) -> Option<Range<usize>> {
         let re = self.regex.as_ref()?;
         let mut hi = starts.end.min(buffer.len() + 1);
@@ -355,7 +407,9 @@ impl Searcher {
             let lo = prev_boundary(buffer, lo).max(starts.start);
             let mut found = None;
             regex_scan(re, buffer, lo..hi, end_limit, |_, m, _| {
-                found = Some(m);
+                if accept(&m) {
+                    found = Some(m);
+                }
                 true
             });
             if found.is_some() {
@@ -499,14 +553,6 @@ fn next_boundary_at_or_after(buffer: &Buffer, mut at: usize) -> usize {
         at += 1;
     }
     at
-}
-
-/// `at` 다음 글자 경계 (문서 끝이면 그대로).
-fn next_boundary(buffer: &Buffer, at: usize) -> usize {
-    if at >= buffer.len() {
-        return buffer.len();
-    }
-    next_boundary_at_or_after(buffer, at + 1)
 }
 
 #[cfg(test)]
