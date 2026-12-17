@@ -3,6 +3,7 @@ use crate::text::Buffer;
 
 struct FakeHost {
     clip: Option<String>,
+    visible: Range<usize>,
 }
 
 impl Host for FakeHost {
@@ -13,7 +14,7 @@ impl Host for FakeHost {
         self.clip = Some(text.to_string());
     }
     fn visible_lines(&self) -> Range<usize> {
-        0..10
+        self.visible.clone()
     }
 }
 
@@ -62,7 +63,10 @@ impl T {
             vi: Vi::new(),
             sh: Shared::default(),
             ed: Editor::new(Buffer::from_bytes(text.as_bytes().to_vec())),
-            host: FakeHost { clip: None },
+            host: FakeHost {
+                clip: None,
+                visible: 0..10,
+            },
         };
         t.vi.sync(&mut t.ed);
         t
@@ -1069,10 +1073,24 @@ fn empty_matches_with_word_edges_do_not_hang() {
     let mut t = T::new("xx ab");
     t.feed(r"/\<a\|b\><CR>");
     assert_eq!(t.cur(), 3);
-    // 마지막 빈 줄에서 :s 는 윗줄을 바꾸지 않는다
+    // 마지막 빈 줄(마우스로 갈 수 있다)에서 :s 는 윗줄을 바꾸지 않는다
     let mut t = T::new("x\nx\n");
-    t.feed("G:s/x/y/<CR>");
+    t.ed.set_cursor(4, false);
+    t.feed(":s/x/y/<CR>");
     assert_eq!(t.text(), "x\nx\n");
+    // G 는 vim처럼 파일 끝 줄바꿈 뒤 빈 줄이 아니라 글자가 있는 마지막 줄로
+    let mut t = T::new("a\n  b\n");
+    t.feed("G");
+    assert_eq!(t.cur(), 4);
+    t.feed("gg9G");
+    assert_eq!(t.cur(), 4);
+    // 보이는 줄이 문서 끝을 넘어도 (긴 마지막 줄 중간이 맨 위) H M L 은 마지막 줄로
+    for key in ["H", "M", "L", "3H", "3L"] {
+        let mut t = T::new("a\nlong");
+        t.host.visible = 2..3;
+        t.feed(key);
+        assert_eq!(t.cur(), 2, "{key}");
+    }
 }
 
 #[test]

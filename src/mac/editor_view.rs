@@ -16,7 +16,7 @@ use barim::text::highlight::{Highlighter, Kind, Span, Syntax};
 use barim::text::layout::{CELL, DisplayLine, MAX_DRAW_CHARS, position_at};
 use barim::text::search::Searcher;
 use barim::text::vi::{self, Effect, Key, Mode as ViMode, ScrollTo, Vi};
-use barim::text::wrap::{Wrap, row_ranges, wrap_points};
+use barim::text::wrap::{Wrap, row_ranges};
 use barim::text::{Buffer, Editor, Motion, Selection, detect_indent};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, Sel};
@@ -660,7 +660,7 @@ impl EditorView {
         iv.highlighter.replace(None);
         iv.editor.replace(new_editor(buffer));
         self.update_ruler_thickness();
-        self.set_wrap_width();
+        self.set_wrap_width(false);
         if let Some(vi) = iv.vi.borrow_mut().as_mut() {
             *vi = Vi::new();
         }
@@ -707,7 +707,8 @@ impl EditorView {
             .set(((width - 2.0 * PAD_X).max(0.0) / old * new + 2.0 * PAD_X).ceil());
         self.grow_width_for_caret_line();
         self.update_ruler_thickness();
-        self.set_wrap_width();
+        // 칸 수가 같아도 글자 폭·탭 너비가 바뀌었으니 다시 센다.
+        self.set_wrap_width(true);
         self.update_frame_size();
         self.restore_top(top);
         self.refresh(false);
@@ -728,7 +729,7 @@ impl EditorView {
             let buffer = editor.buffer();
             (buffer.line_start(line), buffer.line(line))
         };
-        let rows = self.line_rows(&text);
+        let rows = self.line_rows(line, &text);
         Some(start + rows[sub.min(rows.len() - 1)].start)
     }
 
@@ -740,7 +741,7 @@ impl EditorView {
                 let line = buffer.line_of_offset(offset.min(buffer.len()));
                 (line, buffer.line_start(line), buffer.line(line))
             };
-            let rows = self.line_rows(&text);
+            let rows = self.line_rows(line, &text);
             let row = self.first_row_of(line) + row_of_byte(&rows, offset.saturating_sub(start));
             PAD_Y + row as f64 * self.ivars().m().line_height
         });
@@ -808,19 +809,20 @@ impl EditorView {
     /// 보던 맨 위 화면 줄은 그대로 둔다.
     fn rewrap(&self) {
         let top = self.top_anchor();
-        self.set_wrap_width();
+        self.set_wrap_width(false);
         self.update_frame_size();
         self.restore_top(top);
         self.refresh(false);
     }
 
-    /// 편집기의 줄바꿈 폭을 지금 설정과 보이는 폭에 맞춘다.
-    fn set_wrap_width(&self) {
+    /// 편집기의 줄바꿈 폭을 지금 설정과 보이는 폭에 맞춘다. `force`면 폭이 같아도
+    /// 다시 센다 (글꼴, 크기, 탭 너비가 바뀐 때).
+    fn set_wrap_width(&self, force: bool) {
         let iv = self.ivars();
         iv.wrap_pending.set(false);
         let width = iv.soft_wrap.get().then(|| self.wrap_units());
         let same = iv.editor.borrow().wrap().map(Wrap::width) == width;
-        if !same {
+        if force || !same {
             iv.editor.borrow_mut().set_wrap_width(width);
         }
         if width.is_none() {
@@ -1329,9 +1331,10 @@ impl EditorView {
     }
 
     /// 문서 줄 글자(`\n` 제외)를 화면 줄 구간들로.
-    fn line_rows(&self, text: &str) -> Vec<std::ops::Range<usize>> {
-        match self.ivars().editor.borrow().wrap() {
-            Some(w) => row_ranges(text.len(), &wrap_points(text, w.width())),
+    fn line_rows(&self, line: usize, text: &str) -> Vec<std::ops::Range<usize>> {
+        let editor = self.ivars().editor.borrow();
+        match editor.wrap() {
+            Some(_) => row_ranges(text.len(), &editor.wrap_points_of(line, text)),
             None => {
                 #[allow(clippy::single_range_in_vec_init)] // 화면 줄 하나 = 줄 전체
                 let whole = vec![0..text.len()];
@@ -1358,7 +1361,7 @@ impl EditorView {
     fn head_row(&self) -> (usize, String, Vec<std::ops::Range<usize>>, usize, usize) {
         let (line, byte) = self.head_position();
         let text = self.ivars().editor.borrow().buffer().line(line);
-        let rows = self.line_rows(&text);
+        let rows = self.line_rows(line, &text);
         let sub = row_of_byte(&rows, byte);
         (line, text, rows, sub, byte)
     }
@@ -1446,7 +1449,7 @@ impl EditorView {
         let row = ((point.y - PAD_Y) / iv.m().line_height).floor().max(0.0) as usize;
         let (line, sub) = self.row_line(row.min(self.row_total().saturating_sub(1)));
         let text = iv.editor.borrow().buffer().line(line);
-        let rows = self.line_rows(&text);
+        let rows = self.line_rows(line, &text);
         let r = rows[sub.min(rows.len() - 1)].clone();
         let (display, ct_line) = self.layout_row(&text[r.clone()], None);
         // SAFETY: 유효한 줄.
@@ -1560,7 +1563,7 @@ impl EditorView {
                 let buffer = editor.buffer();
                 (buffer.line(line), buffer.line_start(line))
             };
-            let rows = self.line_rows(&text);
+            let rows = self.line_rows(line, &text);
             let base_row = self.first_row_of(line);
             let head_sub = (line == head_line).then(|| row_of_byte(&rows, head_byte));
             for (sub, r) in rows.iter().enumerate() {
@@ -2009,7 +2012,8 @@ impl EditorView {
         let (first_line, sub) = self.row_line(first);
         let first_line = if sub > 0 { first_line + 1 } else { first_line };
         let (last_line, _) = self.row_line(last.saturating_sub(1));
-        first_line..(last_line + 1).max(first_line + 1)
+        let first_line = first_line.min(last_line);
+        first_line..last_line + 1
     }
 }
 

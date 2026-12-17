@@ -7,7 +7,9 @@
 //! 시작 위치 순으로 정렬되어 서로 겹치지 않는다. 그중 하나가 "주 선택"으로,
 //! 입력기 위치와 화면 따라가기의 기준이다. 커서가 하나일 때는 예전과 똑같이 움직인다.
 
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use super::Buffer;
 use super::history::{self, Change, Cursors, Edit, History, Kind, Replacement, Spans};
@@ -87,7 +89,16 @@ pub struct Editor {
     indent_unit: String,
     /// 자동 줄바꿈 (켜져 있을 때만). 위·아래 이동이 화면 줄 단위가 된다.
     wrap: Option<Wrap>,
+    /// 아주 긴 줄 하나의 끊는 자리: (줄, 문서 판, 폭, 자리). 수십 MB짜리 한 줄에서
+    /// 키를 누르거나 그릴 때마다 줄 전체를 다시 세지 않게 한다.
+    row_cache: RefCell<Option<RowCache>>,
 }
+
+/// (줄, 문서 판, 폭, 끊는 자리).
+type RowCache = (usize, u64, usize, Rc<[usize]>);
+
+/// 이보다 긴 줄만 끊는 자리를 기억해 둔다.
+const ROW_CACHE_BYTES: usize = 64 * 1024;
 
 /// `\r\n`, `\r`, `\n`을 모두 `newline`으로 바꾼다.
 /// 좌우 이동에서 글자 묶음을 찾을 때 커서 앞뒤로 보는 바이트 수.
@@ -171,6 +182,7 @@ impl Editor {
             auto_indent: false,
             indent_unit: "\t".to_string(),
             wrap: None,
+            row_cache: RefCell::new(None),
         }
     }
 
@@ -733,6 +745,8 @@ impl Editor {
     /// 자동 줄바꿈 폭(단위)을 정한다. None이면 끈다.
     pub fn set_wrap_width(&mut self, width: Option<usize>) {
         self.buffer.take_edit_span();
+        // 폭이 같아도 글꼴·탭 너비가 바뀌었을 수 있으니 기억도 버린다.
+        self.row_cache.replace(None);
         self.wrap = width.map(|w| Wrap::new(&self.buffer, w));
     }
 
@@ -742,6 +756,28 @@ impl Editor {
         if let (Some(wrap), Some((from, tail))) = (self.wrap.as_mut(), span) {
             wrap.update(&self.buffer, from, tail);
         }
+    }
+
+    /// 줄 `line`(글자 `text`, `\n` 제외)의 화면 줄 끊는 자리. 자동 줄바꿈이 꺼져 있으면
+    /// 비어 있다. 아주 긴 줄은 문서가 바뀔 때까지 기억해 둔다.
+    pub fn wrap_points_of(&self, line: usize, text: &str) -> Rc<[usize]> {
+        let Some(wrap) = &self.wrap else {
+            return Rc::from([]);
+        };
+        let width = wrap.width();
+        if text.len() < ROW_CACHE_BYTES {
+            return wrap_points(text, width).into();
+        }
+        let rev = self.buffer.rev();
+        if let Some((l, r, w, points)) = &*self.row_cache.borrow()
+            && (*l, *r, *w) == (line, rev, width)
+        {
+            return points.clone();
+        }
+        let points: Rc<[usize]> = wrap_points(text, width).into();
+        self.row_cache
+            .replace(Some((line, rev, width, points.clone())));
+        points
     }
 
     /// 자동 줄바꿈 상태 ([`Editor::sync_wrap`] 뒤에 본다).
@@ -817,11 +853,11 @@ impl Editor {
     fn row_edge(&self, offset: usize, end: bool) -> usize {
         let line = self.buffer.line_of_offset(offset);
         let range = self.buffer.line_range(line);
-        let Some(wrap) = &self.wrap else {
+        if self.wrap.is_none() {
             return if end { range.end } else { range.start };
-        };
+        }
         let text = self.buffer.line(line);
-        let points = wrap_points(&text, wrap.width());
+        let points = self.wrap_points_of(line, &text);
         if points.is_empty() {
             return if end { range.end } else { range.start };
         }
@@ -842,7 +878,7 @@ impl Editor {
     fn vertical_rows(&self, wrap: &Wrap, sel: Selection, delta: isize, extend: bool) -> Selection {
         let (line, byte) = self.line_and_byte(sel.head);
         let text = self.buffer.line(line);
-        let points = wrap_points(&text, wrap.width());
+        let points = self.wrap_points_of(line, &text);
         let sub = row_at(&points, byte);
         let ranges = row_ranges(text.len(), &points);
         let r = ranges[sub.min(ranges.len() - 1)].clone();
@@ -859,7 +895,7 @@ impl Editor {
             let (target_line, target_sub) =
                 wrap.line_of_row(row.saturating_add_signed(delta).min(last));
             let target_text = self.buffer.line(target_line);
-            let target_points = wrap_points(&target_text, wrap.width());
+            let target_points = self.wrap_points_of(target_line, &target_text);
             let target_ranges = row_ranges(target_text.len(), &target_points);
             let tr = target_ranges[target_sub.min(target_ranges.len() - 1)].clone();
             let row_text = &target_text[tr.clone()];

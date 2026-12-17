@@ -75,6 +75,8 @@ pub struct Buffer {
     /// 마지막으로 물어본 뒤 고친 범위: (가장 앞 위치, 고치지 않은 끝부분 바이트 수).
     /// 자동 줄바꿈이 바뀐 줄만 다시 세는 데 쓴다.
     edit_span: Option<(usize, usize)>,
+    /// 고칠 때마다 늘어나는 판 번호 (내용으로 센 것을 기억해 둘 때 쓴다).
+    rev: u64,
 }
 
 /// piece가 이보다 많아지면 `replace_many`가 문서를 한 덩어리로 다시 만든다.
@@ -155,6 +157,7 @@ impl Buffer {
             newlines,
             changed_from: None,
             edit_span: None,
+            rev: 0,
         };
         buffer.reindex_from(0);
         buffer
@@ -450,14 +453,16 @@ impl Buffer {
         for chunk in self.chunks() {
             bytes.extend_from_slice(chunk);
         }
-        let (changed_from, edit_span) = (self.changed_from, self.edit_span);
+        let (changed_from, edit_span, rev) = (self.changed_from, self.edit_span, self.rev);
         *self = Buffer::from_bytes(bytes);
         self.changed_from = changed_from;
         self.edit_span = edit_span;
+        self.rev = rev;
     }
 
     /// 고치기 전 문서의 `offset..end`를 고친다.
     fn note_change(&mut self, offset: usize, end: usize) {
+        self.rev += 1;
         self.changed_from = Some(self.changed_from.map_or(offset, |c| c.min(offset)));
         // 고친 곳 뒤는 그대로 남는다 (뒤에서 고친 것이 앞의 끝부분을 줄일 뿐).
         let tail = self.len - end;
@@ -465,6 +470,11 @@ impl Buffer {
             Some((from, t)) => (from.min(offset), t.min(tail)),
             None => (offset, tail),
         });
+    }
+
+    /// 판 번호: 내용이 바뀔 때마다 달라진다.
+    pub fn rev(&self) -> u64 {
+        self.rev
     }
 
     /// 마지막으로 물어본 뒤 고친 범위 (가장 앞 위치, 고치지 않은 끝부분 바이트 수).

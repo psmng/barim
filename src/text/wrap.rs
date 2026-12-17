@@ -14,8 +14,14 @@ use super::layout::{CELL, clusters};
 /// 매단다. 화면 줄마다 글자가 하나 이상 들어간다.
 pub fn wrap_points(line: &str, width: usize) -> Vec<usize> {
     let mut points = Vec::new();
+    for_each_point(line, width, |p| points.push(p));
+    points
+}
+
+/// 끊는 자리마다 `f`를 부른다.
+fn for_each_point(line: &str, width: usize, mut f: impl FnMut(usize)) {
     if fits(line, width) {
-        return points;
+        return;
     }
     let width = width.max(CELL);
     let mut start = 0;
@@ -25,12 +31,11 @@ pub fn wrap_points(line: &str, width: usize) -> Vec<usize> {
         };
         start += len;
         if start < line.len() && !is_line_end(&line[start..]) {
-            points.push(start);
+            f(start);
         } else {
             break;
         }
     }
-    points
 }
 
 /// 줄 끝 `\r`만 남았는지 (CRLF 줄의 끝은 새 화면 줄로 넘기지 않는다).
@@ -46,6 +51,13 @@ fn fits(line: &str, width: usize) -> bool {
 
 /// `rest` 앞에서 화면 줄 하나에 들어갈 바이트 수. 다 들어가면 None.
 fn row_len(rest: &str, width: usize) -> Option<usize> {
+    match ascii_row_len(rest, width) {
+        Some(len) => len,
+        None => row_len_slow(rest, width),
+    }
+}
+
+fn row_len_slow(rest: &str, width: usize) -> Option<usize> {
     // 끊을 수 있는 곳: 공백 뒤, 한자·가나 앞.
     let mut last_break = None;
     for (start, end, at, w) in clusters(rest) {
@@ -65,6 +77,31 @@ fn row_len(rest: &str, width: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// 화면 줄이 보통 ASCII(한 칸짜리, 탭·제어 문자 없음)로만 이루어졌을 때의
+/// [`row_len`]. 글자마다 너비를 재지 않고 바이트로 바로 센다. 넘치는 글자가
+/// 공백이거나 ASCII가 아닌 글자가 섞이면 None (느린 길로).
+fn ascii_row_len(rest: &str, width: usize) -> Option<Option<usize>> {
+    let cols = width / CELL;
+    let bytes = rest.as_bytes();
+    // 넘치는 글자까지 봐야 그 앞 글자에 붙는 글자(결합 문자 등)가 없는지 안다.
+    let probe = &bytes[..bytes.len().min(cols + 1)];
+    if cols == 0 || !probe.iter().all(|&b| (0x20..0x7f).contains(&b)) {
+        return None;
+    }
+    if bytes.len() <= cols {
+        return Some(None);
+    }
+    if bytes[cols] == b' ' {
+        return None;
+    }
+    // 마지막 공백 뒤에서 끊는다. 공백이 없으면 넘치는 글자 앞에서.
+    let at = probe[..cols]
+        .iter()
+        .rposition(|&b| b == b' ')
+        .map_or(cols, |i| i + 1);
+    Some(Some(at))
 }
 
 /// 낱말 안이어도 앞에서 끊을 수 있는 글자 (한자·가나). 한글은 낱말 단위로 끊는다.
@@ -162,10 +199,9 @@ impl Wrap {
 
 /// 줄 하나의 화면 줄 수.
 fn row_count(text: &str, width: usize) -> u32 {
-    if fits(text, width) {
-        return 1;
-    }
-    wrap_points(text, width).len() as u32 + 1
+    let mut rows = 1;
+    for_each_point(text, width, |_| rows += 1);
+    rows
 }
 
 /// 줄 안 화면 줄들의 바이트 구간 (`points`는 [`wrap_points`] 결과).
@@ -189,6 +225,45 @@ mod tests {
     use super::*;
 
     const C: usize = CELL;
+
+    #[test]
+    fn long_line_points_are_remembered_until_edit() {
+        use crate::text::Editor;
+        let line = "word ".repeat(20_000);
+        let mut e = Editor::new(Buffer::from_bytes(line.clone().into_bytes()));
+        e.set_wrap_width(Some(12 * C));
+        let first = e.wrap_points_of(0, &line);
+        assert!(std::rc::Rc::ptr_eq(&first, &e.wrap_points_of(0, &line)));
+        e.set_cursor(0, false);
+        e.insert("x");
+        let text = e.buffer().line(0);
+        assert_eq!(&*e.wrap_points_of(0, &text), &wrap_points(&text, 12 * C)[..]);
+        e.set_wrap_width(Some(12 * C));
+        assert!(!std::rc::Rc::ptr_eq(&first, &e.wrap_points_of(0, &text)));
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_slow_path() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rand = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let pieces = ["a", "b", " ", "  ", "xyz", "é", "\t", "한", "e\u{301}", "."];
+        let mut fast = 0;
+        for _ in 0..20000 {
+            let len = rand(40);
+            let text: String = (0..len).map(|_| pieces[rand(pieces.len())]).collect();
+            let width = rand(12) * C + [0, C / 2][rand(2)];
+            if let Some(got) = ascii_row_len(&text, width) {
+                fast += 1;
+                assert_eq!(got, row_len_slow(&text, width), "{text:?} {width}");
+            }
+        }
+        assert!(fast > 1000);
+    }
 
     #[test]
     fn wraps_after_spaces_or_anywhere_in_long_words() {

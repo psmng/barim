@@ -1445,6 +1445,8 @@ impl Vi {
                 (r.start + byte_covering(&t, (n - 1) * CELL), Kind::Exclusive)
             }
             Motion::GotoLine | Motion::FirstLine => {
+                // vim처럼 파일 끝 줄바꿈 뒤의 빈 줄은 줄로 치지 않는다.
+                let last = last_real_line(buf);
                 let default = if m == Motion::GotoLine { last } else { 0 };
                 let l = count.map_or(default, |c| c.saturating_sub(1)).min(last);
                 (first_non_blank(buf, l), Kind::Linewise)
@@ -1470,10 +1472,9 @@ impl Vi {
             Motion::ParagraphBack => (text::paragraph_back(buf, from, n), Kind::Exclusive),
             Motion::ScreenTop | Motion::ScreenMiddle | Motion::ScreenBottom => {
                 let v = host.visible_lines();
-                let (top, bottom) = (
-                    v.start.min(last),
-                    v.end.saturating_sub(1).clamp(v.start, last).min(last),
-                );
+                // 맨 위에 마지막 줄 중간이 걸리면 v.start가 마지막 줄을 넘을 수 있다.
+                let top = v.start.min(last);
+                let bottom = v.end.saturating_sub(1).clamp(top, last);
                 let l = match m {
                     Motion::ScreenTop => (top + n - 1).min(bottom),
                     Motion::ScreenBottom => bottom.saturating_sub(n - 1).max(top),
