@@ -38,7 +38,9 @@ use super::{prefs, recent_menu, restore};
 /// 새 창의 기본 크기 (포인트 단위).
 const INITIAL_WIDTH: f64 = 900.0;
 const INITIAL_HEIGHT: f64 = 640.0;
-const UNTITLED: &str = "제목 없음";
+fn untitled() -> &'static str {
+    barim::tr!("제목 없음", "Untitled")
+}
 
 thread_local! {
     /// 열린 문서들. 여기서 빠지면 문서와 창이 해제된다.
@@ -279,7 +281,7 @@ impl Document {
                 || path.display().to_string(),
                 |n| n.to_string_lossy().into_owned(),
             ),
-            None => UNTITLED.to_string(),
+            None => untitled().to_string(),
         }
     }
 
@@ -294,7 +296,7 @@ impl Document {
             }
             None => {
                 window.setRepresentedFilename(ns_string!(""));
-                window.setTitle(&NSString::from_str(UNTITLED));
+                window.setTitle(&NSString::from_str(untitled()));
             }
         }
         window.setDocumentEdited(self.is_dirty());
@@ -305,7 +307,7 @@ impl Document {
         };
         let encoding = self.ivars().encoding.get().name();
         let subtitle = match self.editor().syntax() {
-            Some(syntax) => format!("{} · {encoding} · {newline}", syntax.name),
+            Some(syntax) => format!("{} · {encoding} · {newline}", syntax.label()),
             None => format!("{encoding} · {newline}"),
         };
         window.setSubtitle(&NSString::from_str(&subtitle));
@@ -317,9 +319,20 @@ impl Document {
             return;
         };
         if self.is_dirty() {
-            let message = format!("{}(으)로 다시 열까요?", encoding.name());
-            let detail = "다시 열면 저장하지 않은 변경 사항이 사라집니다.";
-            let choice = alert(self.mtm(), &message, detail, &["다시 열기", "취소"]);
+            let message = barim::trf!("{}(으)로 다시 열까요?", "Reopen as {}?", encoding.name());
+            let detail = barim::tr!(
+                "다시 열면 저장하지 않은 변경 사항이 사라집니다.",
+                "Reopening discards your unsaved changes."
+            );
+            let choice = alert(
+                self.mtm(),
+                &message,
+                detail,
+                &[
+                    barim::tr!("다시 열기", "Reopen"),
+                    barim::tr!("취소", "Cancel"),
+                ],
+            );
             if choice != NSAlertFirstButtonReturn {
                 return;
             }
@@ -327,8 +340,17 @@ impl Document {
         match file::load(&path, Some(encoding), &CfCodec, &SnapshotMapper) {
             Ok(loaded) => self.set_loaded(loaded, path),
             Err(err) => {
-                let message = format!("“{}”을(를) 다시 열 수 없습니다.", self.display_name());
-                alert(self.mtm(), &message, &err.to_string(), &["확인"]);
+                let message = barim::trf!(
+                    "“{}”을(를) 다시 열 수 없습니다.",
+                    "Couldn’t reopen “{}”.",
+                    self.display_name()
+                );
+                alert(
+                    self.mtm(),
+                    &message,
+                    &err.to_string(),
+                    &[barim::tr!("확인", "OK")],
+                );
             }
         }
     }
@@ -348,10 +370,16 @@ impl Document {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 if !iv.missing.replace(true) {
                     self.update_title();
-                    let message =
-                        format!("“{}”이(가) 디스크에서 사라졌습니다.", self.display_name());
-                    let detail = "내용은 편집기에 남아 있습니다. 저장하면 파일을 다시 만듭니다.";
-                    alert(self.mtm(), &message, detail, &["확인"]);
+                    let message = barim::trf!(
+                        "“{}”이(가) 디스크에서 사라졌습니다.",
+                        "“{}” was deleted from the disk.",
+                        self.display_name()
+                    );
+                    let detail = barim::tr!(
+                        "내용은 편집기에 남아 있습니다. 저장하면 파일을 다시 만듭니다.",
+                        "The text is still in the editor. Saving creates the file again."
+                    );
+                    alert(self.mtm(), &message, detail, &[barim::tr!("확인", "OK")]);
                 }
             }
             // 읽을 권한이 없어졌거나 디스크를 뺀 경우 등: 묻지 않는다.
@@ -363,12 +391,24 @@ impl Document {
                 iv.missing.set(false);
                 let reload = !(self.has_edits() || iv.kept_mine.get()) || {
                     self.window().makeKeyAndOrderFront(None);
-                    let message = format!(
+                    let message = barim::trf!(
                         "“{}”이(가) 다른 프로그램에서 바뀌었습니다.",
+                        "“{}” was changed by another program.",
                         self.display_name()
                     );
-                    let detail = "다시 읽으면 이 창에서 저장하지 않은 변경 사항이 사라집니다.";
-                    let choice = alert(self.mtm(), &message, detail, &["다시 읽기", "내 것 유지"]);
+                    let detail = barim::tr!(
+                        "다시 읽으면 이 창에서 저장하지 않은 변경 사항이 사라집니다.",
+                        "Reloading discards the unsaved changes in this window."
+                    );
+                    let choice = alert(
+                        self.mtm(),
+                        &message,
+                        detail,
+                        &[
+                            barim::tr!("다시 읽기", "Reload"),
+                            barim::tr!("내 것 유지", "Keep Mine"),
+                        ],
+                    );
                     choice == NSAlertFirstButtonReturn
                 };
                 if reload {
@@ -404,8 +444,17 @@ impl Document {
                 true
             }
             Err(err) => {
-                let message = format!("“{}”을(를) 다시 읽을 수 없습니다.", self.display_name());
-                alert(self.mtm(), &message, &err.to_string(), &["확인"]);
+                let message = barim::trf!(
+                    "“{}”을(를) 다시 읽을 수 없습니다.",
+                    "Couldn’t reload “{}”.",
+                    self.display_name()
+                );
+                alert(
+                    self.mtm(),
+                    &message,
+                    &err.to_string(),
+                    &[barim::tr!("확인", "OK")],
+                );
                 false
             }
         }
@@ -465,16 +514,24 @@ impl Document {
         if !self.is_dirty() {
             return reloaded(self);
         }
-        let message = format!(
+        let message = barim::trf!(
             "“{}”이(가) 다른 프로그램에서 바뀌었습니다.",
+            "“{}” was changed by another program.",
             self.display_name()
         );
-        let detail = "덮어쓰면 바깥에서 바꾼 내용이, 다시 읽으면 이 창에서 고친 내용이 사라집니다.";
+        let detail = barim::tr!(
+            "덮어쓰면 바깥에서 바꾼 내용이, 다시 읽으면 이 창에서 고친 내용이 사라집니다.",
+            "Overwriting discards the other program’s changes; reloading discards the changes in this window."
+        );
         let choice = alert(
             self.mtm(),
             &message,
             detail,
-            &["덮어쓰기", "취소", "다시 읽기"],
+            &[
+                barim::tr!("덮어쓰기", "Overwrite"),
+                barim::tr!("취소", "Cancel"),
+                barim::tr!("다시 읽기", "Reload"),
+            ],
         );
         if choice == NSAlertFirstButtonReturn {
             BeforeWrite::Write
@@ -499,10 +556,24 @@ impl Document {
             match written {
                 Ok(()) => break,
                 Err(err) if file::is_unrepresentable(&err) => {
-                    let message =
-                        format!("{}에 없는 글자가 있어 저장할 수 없습니다.", encoding.name());
-                    let detail = "UTF-8로 저장하면 모든 글자를 저장할 수 있습니다.";
-                    let choice = alert(self.mtm(), &message, detail, &["UTF-8로 저장", "취소"]);
+                    let message = barim::trf!(
+                        "{}에 없는 글자가 있어 저장할 수 없습니다.",
+                        "Some characters can’t be saved in {}.",
+                        encoding.name()
+                    );
+                    let detail = barim::tr!(
+                        "UTF-8로 저장하면 모든 글자를 저장할 수 있습니다.",
+                        "UTF-8 can store every character."
+                    );
+                    let choice = alert(
+                        self.mtm(),
+                        &message,
+                        detail,
+                        &[
+                            barim::tr!("UTF-8로 저장", "Save as UTF-8"),
+                            barim::tr!("취소", "Cancel"),
+                        ],
+                    );
                     if choice != NSAlertFirstButtonReturn {
                         return false;
                     }
@@ -510,8 +581,17 @@ impl Document {
                     iv.encoding.set(encoding);
                 }
                 Err(err) => {
-                    let message = format!("“{}”을(를) 저장할 수 없습니다.", path.display());
-                    alert(self.mtm(), &message, &err.to_string(), &["확인"]);
+                    let message = barim::trf!(
+                        "“{}”을(를) 저장할 수 없습니다.",
+                        "Couldn’t save “{}”.",
+                        path.display()
+                    );
+                    alert(
+                        self.mtm(),
+                        &message,
+                        &err.to_string(),
+                        &[barim::tr!("확인", "OK")],
+                    );
                     return false;
                 }
             }
@@ -536,7 +616,7 @@ impl Document {
         panel.setCanCreateDirectories(true);
         let name = match &*self.ivars().path.borrow() {
             Some(_) => self.display_name(),
-            None => format!("{UNTITLED}.txt"),
+            None => format!("{}.txt", untitled()),
         };
         panel.setNameFieldStringValue(&NSString::from_str(&name));
         if panel.runModal() != NSModalResponseOK {
@@ -564,13 +644,24 @@ impl Document {
     }
 
     fn ask_discard(&self) -> bool {
-        let message = format!("“{}”의 변경 사항을 저장할까요?", self.display_name());
-        let detail = "저장하지 않으면 변경 사항이 사라집니다.";
+        let message = barim::trf!(
+            "“{}”의 변경 사항을 저장할까요?",
+            "Save changes to “{}”?",
+            self.display_name()
+        );
+        let detail = barim::tr!(
+            "저장하지 않으면 변경 사항이 사라집니다.",
+            "Your changes will be lost if you don’t save them."
+        );
         let choice = alert(
             self.mtm(),
             &message,
             detail,
-            &["저장", "취소", "저장 안 함"],
+            &[
+                barim::tr!("저장", "Save"),
+                barim::tr!("취소", "Cancel"),
+                barim::tr!("저장 안 함", "Don’t Save"),
+            ],
         );
         if choice == NSAlertFirstButtonReturn {
             self.save(false)
@@ -781,7 +872,7 @@ pub fn alert(mtm: MainThreadMarker, message: &str, detail: &str, buttons: &[&str
     for title in buttons {
         let button = alert.addButtonWithTitle(&NSString::from_str(title));
         // 영어 "Cancel"이 아니면 AppKit이 Esc를 붙여 주지 않는다.
-        if *title == "취소" {
+        if *title == barim::tr!("취소", "Cancel") {
             button.setKeyEquivalent(ns_string!("\u{1b}"));
         }
     }

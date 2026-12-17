@@ -167,7 +167,11 @@ fn load_bytes(bytes: Vec<u8>, forced: Option<Encoding>, codec: &dyn Codec) -> io
     let bytes = match encoding::decode(bytes, guess, codec) {
         Ok(text) => return Ok(loaded(text, guess)),
         Err(_) if forced.is_some() => {
-            let message = format!("{}(으)로 읽을 수 없는 바이트가 있습니다.", guess.name());
+            let name = guess.name();
+            let message = crate::trf!(
+                "{name}(으)로 읽을 수 없는 바이트가 있습니다.",
+                "The file has bytes that can’t be read as {name}."
+            );
             return Err(io::Error::new(io::ErrorKind::InvalidData, message));
         }
         Err(bytes) => bytes,

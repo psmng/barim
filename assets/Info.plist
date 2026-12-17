@@ -3,7 +3,15 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
-	<string>ko</string>
+	<string>en</string>
+	<!-- 앱이 고르는 언어(prefs::languages, l10n::prefers_english)와 AppKit이 그리는
+	     열기·저장 창, 자동으로 붙는 메뉴 항목의 언어를 맞춘다. 아래 파일 종류 이름의
+	     한국어는 assets/ko.lproj/InfoPlist.strings. -->
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>ko</string>
+	</array>
 	<key>CFBundleDisplayName</key>
 	<string>barim</string>
 	<key>CFBundleExecutable</key>
@@ -38,7 +46,7 @@
 	<array>
 		<dict>
 			<key>CFBundleTypeName</key>
-			<string>텍스트</string>
+			<string>Text</string>
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
 			<key>LSHandlerRank</key>
@@ -55,7 +63,7 @@
 		</dict>
 		<dict>
 			<key>CFBundleTypeName</key>
-			<string>모든 파일</string>
+			<string>All Files</string>
 			<key>CFBundleTypeRole</key>
 			<string>Editor</string>
 			<key>LSHandlerRank</key>
@@ -75,7 +83,7 @@
 			<key>UTTypeIdentifier</key>
 			<string>io.github.psmng.barim.rust-source</string>
 			<key>UTTypeDescription</key>
-			<string>Rust 소스</string>
+			<string>Rust Source</string>
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.source-code</string>
@@ -92,7 +100,7 @@
 			<key>UTTypeIdentifier</key>
 			<string>io.github.psmng.barim.go-source</string>
 			<key>UTTypeDescription</key>
-			<string>Go 소스</string>
+			<string>Go Source</string>
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.source-code</string>
@@ -109,7 +117,7 @@
 			<key>UTTypeIdentifier</key>
 			<string>io.github.psmng.barim.kotlin-source</string>
 			<key>UTTypeDescription</key>
-			<string>Kotlin 소스</string>
+			<string>Kotlin Source</string>
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.source-code</string>
@@ -127,7 +135,7 @@
 			<key>UTTypeIdentifier</key>
 			<string>io.github.psmng.barim.gradle-script</string>
 			<key>UTTypeDescription</key>
-			<string>Gradle 스크립트</string>
+			<string>Gradle Script</string>
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.source-code</string>
@@ -144,7 +152,7 @@
 			<key>UTTypeIdentifier</key>
 			<string>io.github.psmng.barim.typescript-source</string>
 			<key>UTTypeDescription</key>
-			<string>TypeScript 소스</string>
+			<string>TypeScript Source</string>
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.source-code</string>
@@ -162,7 +170,7 @@
 			<key>UTTypeIdentifier</key>
 			<string>io.github.psmng.barim.jsx-source</string>
 			<key>UTTypeDescription</key>
-			<string>JSX 소스</string>
+			<string>JSX Source</string>
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.source-code</string>
@@ -179,7 +187,7 @@
 			<key>UTTypeIdentifier</key>
 			<string>io.github.psmng.barim.config-text</string>
 			<key>UTTypeDescription</key>
-			<string>설정 파일</string>
+			<string>Configuration File</string>
 			<key>UTTypeConformsTo</key>
 			<array>
 				<string>public.plain-text</string>

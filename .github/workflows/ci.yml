@@ -1,0 +1,72 @@
+# develop에 올릴 때와 master로 가는 PR마다 맥에서 검사한다.
+name: CI
+
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [master]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy rustfmt
+          rustup target add x86_64-apple-darwin
+          rustc --version
+
+      - name: 서식
+        run: cargo fmt --check
+
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: 테스트
+        run: cargo test --lib
+
+      - name: vi 무작위 키 시험 (패닉이면 글을 잃으므로)
+        run: cargo test --release --lib fuzz_keys -- --ignored
+
+      - name: Intel 빌드 확인
+        run: cargo check --release --target x86_64-apple-darwin
+
+      - name: 번들
+        run: scripts/bundle.sh
+
+      - name: 크기와 실행 확인
+        run: |
+          BIN=target/release/barim
+          SIZE=$(stat -f%z "$BIN")
+          VERSION=$("$BIN" --version)
+          echo "$VERSION, 바이너리 $SIZE B"
+          {
+            echo "### $VERSION"
+            echo
+            echo "| 항목 | 값 |"
+            echo "|---|---|"
+            echo "| 바이너리 (arm64) | $SIZE B |"
+            echo "| 앱 zip | $(stat -f%z target/release/bundle/barim-*.zip) B |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: barim-app
+          path: target/release/bundle/barim-*.zip
+          retention-days: 7

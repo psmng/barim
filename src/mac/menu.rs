@@ -19,26 +19,42 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
         mtm,
         ns_string!(""),
         &[
-            Some(("barim에 관하여", sel!(orderFrontStandardAboutPanel:), "")),
+            Some((
+                barim::tr!("barim에 관하여", "About barim"),
+                sel!(orderFrontStandardAboutPanel:),
+                "",
+            )),
             None,
-            Some(("barim 가리기", sel!(hide:), "h")),
-            Some(("모두 보기", sel!(unhideAllApplications:), "")),
+            Some((barim::tr!("barim 가리기", "Hide barim"), sel!(hide:), "h")),
+            Some((
+                barim::tr!("모두 보기", "Show All"),
+                sel!(unhideAllApplications:),
+                "",
+            )),
             None,
-            Some(("barim 종료", sel!(terminate:), "q")),
+            Some((
+                barim::tr!("barim 종료", "Quit barim"),
+                sel!(terminate:),
+                "q",
+            )),
         ],
     );
 
     let file_menu = add_submenu(
         &bar,
         mtm,
-        ns_string!("파일"),
+        &NSString::from_str(barim::tr!("파일", "File")),
         &[
-            Some(("새로 만들기", sel!(newDocument:), "n")),
-            Some(("열기…", sel!(openDocument:), "o")),
+            Some((barim::tr!("새로 만들기", "New"), sel!(newDocument:), "n")),
+            Some((barim::tr!("열기…", "Open…"), sel!(openDocument:), "o")),
             None,
-            Some(("닫기", sel!(performClose:), "w")),
-            Some(("저장", sel!(saveDocument:), "s")),
-            Some(("다른 이름으로 저장…", sel!(saveDocumentAs:), "S")),
+            Some((barim::tr!("닫기", "Close"), sel!(performClose:), "w")),
+            Some((barim::tr!("저장", "Save"), sel!(saveDocument:), "s")),
+            Some((
+                barim::tr!("다른 이름으로 저장…", "Save As…"),
+                sel!(saveDocumentAs:),
+                "S",
+            )),
         ],
     );
     // "열기…" 바로 밑에 최근 사용한 파일.
@@ -46,17 +62,24 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
     file_menu.addItem(&NSMenuItem::separatorItem(mtm));
     file_menu.addItem(&encoding_menu(
         mtm,
-        "인코딩 지정해서 다시 열기",
+        barim::tr!("인코딩 지정해서 다시 열기", "Reopen with Encoding"),
         sel!(reopenWithEncoding:),
     ));
-    file_menu.addItem(&encoding_menu(mtm, "저장할 인코딩", sel!(setSaveEncoding:)));
+    file_menu.addItem(&encoding_menu(
+        mtm,
+        barim::tr!("저장할 인코딩", "Save with Encoding"),
+        sel!(setSaveEncoding:),
+    ));
     file_menu.addItem(&line_ending_menu(mtm));
     file_menu.addItem(&NSMenuItem::separatorItem(mtm));
     // SAFETY: 앱 델리게이트에 정의된 셀렉터.
     let restore = unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
             NSMenuItem::alloc(mtm),
-            ns_string!("끝낼 때 열린 파일 기억"),
+            &NSString::from_str(barim::tr!(
+                "끝낼 때 열린 파일 기억",
+                "Reopen Files at Launch"
+            )),
             Some(sel!(toggleRestoreSession:)),
             ns_string!(""),
         )
@@ -66,32 +89,64 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
     let edit_menu = add_submenu(
         &bar,
         mtm,
-        ns_string!("편집"),
+        &NSString::from_str(barim::tr!("편집", "Edit")),
         &[
-            Some(("실행 취소", sel!(undo:), "z")),
-            Some(("다시 실행", sel!(redo:), "Z")),
+            Some((barim::tr!("실행 취소", "Undo"), sel!(undo:), "z")),
+            Some((barim::tr!("다시 실행", "Redo"), sel!(redo:), "Z")),
             None,
-            Some(("오려두기", sel!(cut:), "x")),
-            Some(("복사하기", sel!(copy:), "c")),
-            Some(("붙이기", sel!(paste:), "v")),
-            Some(("전체 선택", sel!(selectAll:), "a")),
+            Some((barim::tr!("오려두기", "Cut"), sel!(cut:), "x")),
+            Some((barim::tr!("복사하기", "Copy"), sel!(copy:), "c")),
+            Some((barim::tr!("붙이기", "Paste"), sel!(paste:), "v")),
+            Some((barim::tr!("전체 선택", "Select All"), sel!(selectAll:), "a")),
             None,
-            Some(("찾기…", sel!(showFindPanel:), "f")),
-            Some(("다음 찾기", sel!(findNext:), "g")),
-            Some(("이전 찾기", sel!(findPrevious:), "G")),
-            Some(("선택한 내용으로 찾기", sel!(useSelectionForFind:), "e")),
+            Some((barim::tr!("찾기…", "Find…"), sel!(showFindPanel:), "f")),
+            Some((barim::tr!("다음 찾기", "Find Next"), sel!(findNext:), "g")),
+            Some((
+                barim::tr!("이전 찾기", "Find Previous"),
+                sel!(findPrevious:),
+                "G",
+            )),
+            Some((
+                barim::tr!("선택한 내용으로 찾기", "Use Selection for Find"),
+                sel!(useSelectionForFind:),
+                "e",
+            )),
             None,
-            Some(("줄로 이동…", sel!(goToLine:), "l")),
+            Some((
+                barim::tr!("줄로 이동…", "Go to Line…"),
+                sel!(goToLine:),
+                "l",
+            )),
             None,
-            Some(("들여쓰기", sel!(indentLines:), "]")),
-            Some(("내어쓰기", sel!(outdentLines:), "[")),
-            Some(("주석 넣기/빼기", sel!(toggleComment:), "/")),
-            Some(("줄 복제", sel!(duplicateLines:), "D")),
-            Some(("줄을 위로", sel!(moveLinesUp:), "\u{F700}")),
-            Some(("줄을 아래로", sel!(moveLinesDown:), "\u{F701}")),
+            Some((barim::tr!("들여쓰기", "Indent"), sel!(indentLines:), "]")),
+            Some((barim::tr!("내어쓰기", "Outdent"), sel!(outdentLines:), "[")),
+            Some((
+                barim::tr!("주석 넣기/빼기", "Toggle Comment"),
+                sel!(toggleComment:),
+                "/",
+            )),
+            Some((
+                barim::tr!("줄 복제", "Duplicate Line"),
+                sel!(duplicateLines:),
+                "D",
+            )),
+            Some((
+                barim::tr!("줄을 위로", "Move Line Up"),
+                sel!(moveLinesUp:),
+                "\u{F700}",
+            )),
+            Some((
+                barim::tr!("줄을 아래로", "Move Line Down"),
+                sel!(moveLinesDown:),
+                "\u{F701}",
+            )),
             None,
-            Some(("자동 들여쓰기", sel!(toggleAutoIndent:), "")),
-            Some(("vi 모드", sel!(toggleViMode:), "")),
+            Some((
+                barim::tr!("자동 들여쓰기", "Auto Indent"),
+                sel!(toggleAutoIndent:),
+                "",
+            )),
+            Some((barim::tr!("vi 모드", "vi Mode"), sel!(toggleViMode:), "")),
         ],
     );
     // 줄 옮기기는 ⌥↑/⌥↓ (⌥⌘↑/↓는 커서 추가).
@@ -107,11 +162,23 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
     let selection_menu = add_submenu(
         &bar,
         mtm,
-        ns_string!("선택"),
+        &NSString::from_str(barim::tr!("선택", "Selection")),
         &[
-            Some(("다음 일치 항목도 선택", sel!(addNextOccurrence:), "d")),
-            Some(("위에 커서 추가", sel!(addCursorAbove:), "\u{F700}")),
-            Some(("아래에 커서 추가", sel!(addCursorBelow:), "\u{F701}")),
+            Some((
+                barim::tr!("다음 일치 항목도 선택", "Add Next Occurrence"),
+                sel!(addNextOccurrence:),
+                "d",
+            )),
+            Some((
+                barim::tr!("위에 커서 추가", "Add Cursor Above"),
+                sel!(addCursorAbove:),
+                "\u{F700}",
+            )),
+            Some((
+                barim::tr!("아래에 커서 추가", "Add Cursor Below"),
+                sel!(addCursorBelow:),
+                "\u{F701}",
+            )),
         ],
     );
     for index in [1, 2] {
@@ -125,38 +192,71 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
     let view_menu = add_submenu(
         &bar,
         mtm,
-        ns_string!("보기"),
+        &NSString::from_str(barim::tr!("보기", "View")),
         &[
-            Some(("글자 크게", sel!(makeTextBigger:), "+")),
-            Some(("글자 작게", sel!(makeTextSmaller:), "-")),
-            Some(("기본 크기", sel!(makeTextStandardSize:), "0")),
-            Some(("글꼴…", sel!(showFonts:), "t")),
+            Some((
+                barim::tr!("글자 크게", "Bigger"),
+                sel!(makeTextBigger:),
+                "+",
+            )),
+            Some((
+                barim::tr!("글자 작게", "Smaller"),
+                sel!(makeTextSmaller:),
+                "-",
+            )),
+            Some((
+                barim::tr!("기본 크기", "Actual Size"),
+                sel!(makeTextStandardSize:),
+                "0",
+            )),
+            Some((barim::tr!("글꼴…", "Font…"), sel!(showFonts:), "t")),
             None,
-            Some(("자동 줄바꿈", sel!(toggleSoftWrap:), "")),
-            Some(("공백 보기", sel!(toggleWhitespace:), "")),
+            Some((
+                barim::tr!("자동 줄바꿈", "Wrap Lines"),
+                sel!(toggleSoftWrap:),
+                "",
+            )),
+            Some((
+                barim::tr!("공백 보기", "Show Whitespace"),
+                sel!(toggleWhitespace:),
+                "",
+            )),
         ],
     );
     view_menu.addItem(&NSMenuItem::separatorItem(mtm));
     view_menu.addItem(&tagged_menu(
         mtm,
-        "탭 너비",
+        barim::tr!("탭 너비", "Tab Width"),
         sel!(setTabWidth:),
-        &[("2칸", 2), ("4칸", 4), ("8칸", 8)],
+        &[
+            (barim::tr!("2칸", "2 Columns"), 2),
+            (barim::tr!("4칸", "4 Columns"), 4),
+            (barim::tr!("8칸", "8 Columns"), 8),
+        ],
     ));
     view_menu.addItem(&tagged_menu(
         mtm,
-        "들여쓰기",
+        barim::tr!("들여쓰기", "Indent"),
         sel!(setIndent:),
-        &[("탭", 0), ("공백 2칸", 2), ("공백 4칸", 4), ("공백 8칸", 8)],
+        &[
+            (barim::tr!("탭", "Tabs"), 0),
+            (barim::tr!("공백 2칸", "2 Spaces"), 2),
+            (barim::tr!("공백 4칸", "4 Spaces"), 4),
+            (barim::tr!("공백 8칸", "8 Spaces"), 8),
+        ],
     ));
 
     let window_menu = add_submenu(
         &bar,
         mtm,
-        ns_string!("윈도우"),
+        &NSString::from_str(barim::tr!("윈도우", "Window")),
         &[
-            Some(("최소화", sel!(performMiniaturize:), "m")),
-            Some(("확대/축소", sel!(performZoom:), "")),
+            Some((
+                barim::tr!("최소화", "Minimize"),
+                sel!(performMiniaturize:),
+                "m",
+            )),
+            Some((barim::tr!("확대/축소", "Zoom"), sel!(performZoom:), "")),
         ],
     );
 
@@ -224,7 +324,7 @@ fn encoding_menu(mtm: MainThreadMarker, title: &str, action: Sel) -> Retained<NS
 fn line_ending_menu(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
     tagged_menu(
         mtm,
-        "줄바꿈",
+        barim::tr!("줄바꿈", "Line Endings"),
         sel!(setLineEnding:),
         &[("LF (macOS·Linux)", 0), ("CRLF (Windows)", 1)],
     )
