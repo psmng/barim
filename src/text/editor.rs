@@ -7,12 +7,15 @@
 //! 시작 위치 순으로 정렬되어 서로 겹치지 않는다. 그중 하나가 "주 선택"으로,
 //! 입력기 위치와 화면 따라가기의 기준이다. 커서가 하나일 때는 예전과 똑같이 움직인다.
 
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 
 use super::Buffer;
 use super::history::{self, Change, Cursors, Edit, History, Kind, Replacement, Spans};
 use super::layout::{byte_at_position, clusters, is_extending, position_at};
 use super::search::Searcher;
+use super::wrap::{Wrap, row_at, row_ranges, wrap_points};
 
 mod lines;
 
@@ -84,7 +87,18 @@ pub struct Editor {
     auto_indent: bool,
     /// 들여쓰기 한 단계 (탭 또는 공백들).
     indent_unit: String,
+    /// 자동 줄바꿈 (켜져 있을 때만). 위·아래 이동이 화면 줄 단위가 된다.
+    wrap: Option<Wrap>,
+    /// 아주 긴 줄 하나의 끊는 자리: (줄, 문서 판, 폭, 자리). 수십 MB짜리 한 줄에서
+    /// 키를 누르거나 그릴 때마다 줄 전체를 다시 세지 않게 한다.
+    row_cache: RefCell<Option<RowCache>>,
 }
+
+/// (줄, 문서 판, 폭, 끊는 자리).
+type RowCache = (usize, u64, usize, Rc<[usize]>);
+
+/// 이보다 긴 줄만 끊는 자리를 기억해 둔다.
+const ROW_CACHE_BYTES: usize = 64 * 1024;
 
 /// `\r\n`, `\r`, `\n`을 모두 `newline`으로 바꾼다.
 /// 좌우 이동에서 글자 묶음을 찾을 때 커서 앞뒤로 보는 바이트 수.
@@ -167,6 +181,8 @@ impl Editor {
             newline,
             auto_indent: false,
             indent_unit: "\t".to_string(),
+            wrap: None,
+            row_cache: RefCell::new(None),
         }
     }
 
@@ -726,7 +742,51 @@ impl Editor {
     }
 
     /// 모든 커서를 옮긴다. 같은 자리에 모인 커서는 하나로 합친다.
+    /// 자동 줄바꿈 폭(단위)을 정한다. None이면 끈다.
+    pub fn set_wrap_width(&mut self, width: Option<usize>) {
+        self.buffer.take_edit_span();
+        // 폭이 같아도 글꼴·탭 너비가 바뀌었을 수 있으니 기억도 버린다.
+        self.row_cache.replace(None);
+        self.wrap = width.map(|w| Wrap::new(&self.buffer, w));
+    }
+
+    /// 고친 줄의 화면 줄 수를 다시 센다. 문서를 고친 뒤, 화면 줄을 묻기 전에 부른다.
+    pub fn sync_wrap(&mut self) {
+        let span = self.buffer.take_edit_span();
+        if let (Some(wrap), Some((from, tail))) = (self.wrap.as_mut(), span) {
+            wrap.update(&self.buffer, from, tail);
+        }
+    }
+
+    /// 줄 `line`(글자 `text`, `\n` 제외)의 화면 줄 끊는 자리. 자동 줄바꿈이 꺼져 있으면
+    /// 비어 있다. 아주 긴 줄은 문서가 바뀔 때까지 기억해 둔다.
+    pub fn wrap_points_of(&self, line: usize, text: &str) -> Rc<[usize]> {
+        let Some(wrap) = &self.wrap else {
+            return Rc::from([]);
+        };
+        let width = wrap.width();
+        if text.len() < ROW_CACHE_BYTES {
+            return wrap_points(text, width).into();
+        }
+        let rev = self.buffer.rev();
+        if let Some((l, r, w, points)) = &*self.row_cache.borrow()
+            && (*l, *r, *w) == (line, rev, width)
+        {
+            return points.clone();
+        }
+        let points: Rc<[usize]> = wrap_points(text, width).into();
+        self.row_cache
+            .replace(Some((line, rev, width, points.clone())));
+        points
+    }
+
+    /// 자동 줄바꿈 상태 ([`Editor::sync_wrap`] 뒤에 본다).
+    pub fn wrap(&self) -> Option<&Wrap> {
+        self.wrap.as_ref()
+    }
+
     pub fn move_cursor(&mut self, motion: Motion, extend: bool) {
+        self.sync_wrap();
         for i in 0..self.sels.len() {
             self.sels[i] = self.moved(self.sels[i], motion, extend);
         }
@@ -753,12 +813,8 @@ impl Editor {
             Motion::LinesDown(n) => return self.vertical(sel, n as isize, extend),
             Motion::WordLeft => self.word_left(head),
             Motion::WordRight => self.word_right(head),
-            Motion::LineStart => {
-                self.buffer
-                    .line_range(self.buffer.line_of_offset(head))
-                    .start
-            }
-            Motion::LineEnd => self.buffer.line_range(self.buffer.line_of_offset(head)).end,
+            Motion::LineStart => self.row_edge(head, false),
+            Motion::LineEnd => self.row_edge(head, true),
             Motion::DocStart => 0,
             Motion::DocEnd => self.buffer.len(),
         };
@@ -767,6 +823,9 @@ impl Editor {
     }
 
     fn vertical(&self, sel: Selection, delta: isize, extend: bool) -> Selection {
+        if let Some(wrap) = &self.wrap {
+            return self.vertical_rows(wrap, sel, delta, extend);
+        }
         let (line, byte) = self.line_and_byte(sel.head);
         let text = self.buffer.line(line);
         let goal = sel.goal.unwrap_or_else(|| position_at(&text, byte));
@@ -781,6 +840,72 @@ impl Editor {
             let target_text = self.buffer.line(target_line);
             let target_text = target_text.strip_suffix('\r').unwrap_or(&target_text);
             start + byte_at_position(target_text, goal)
+        };
+        Selection {
+            anchor: if extend { sel.anchor } else { target },
+            head: target,
+            goal: Some(goal),
+        }
+    }
+
+    /// 줄 처음/끝. 자동 줄바꿈 중이면 화면 줄의 처음/끝.
+    /// 끊긴 화면 줄의 끝은 다음 화면 줄 처음과 같은 자리라, 그 줄 마지막 글자 앞에 선다.
+    fn row_edge(&self, offset: usize, end: bool) -> usize {
+        let line = self.buffer.line_of_offset(offset);
+        let range = self.buffer.line_range(line);
+        if self.wrap.is_none() {
+            return if end { range.end } else { range.start };
+        }
+        let text = self.buffer.line(line);
+        let points = self.wrap_points_of(line, &text);
+        if points.is_empty() {
+            return if end { range.end } else { range.start };
+        }
+        let ranges = row_ranges(text.len(), &points);
+        let sub = row_at(&points, offset - range.start).min(ranges.len() - 1);
+        let r = ranges[sub].clone();
+        if !end {
+            return range.start + r.start;
+        }
+        if sub + 1 == ranges.len() {
+            return range.end;
+        }
+        let row = &text[r.clone()];
+        range.start + r.start + clusters(row).last().map_or(0, |c| c.0)
+    }
+
+    /// 자동 줄바꿈 중 위·아래: 화면 줄 단위로, 화면 줄 안 가로 위치를 지킨다.
+    fn vertical_rows(&self, wrap: &Wrap, sel: Selection, delta: isize, extend: bool) -> Selection {
+        let (line, byte) = self.line_and_byte(sel.head);
+        let text = self.buffer.line(line);
+        let points = self.wrap_points_of(line, &text);
+        let sub = row_at(&points, byte);
+        let ranges = row_ranges(text.len(), &points);
+        let r = ranges[sub.min(ranges.len() - 1)].clone();
+        let goal = sel
+            .goal
+            .unwrap_or_else(|| position_at(&text[r.clone()], byte - r.start));
+        let row = wrap.first_row(line) + sub;
+        let last = wrap.total_rows().saturating_sub(1);
+        let target = if delta < 0 && row == 0 {
+            0
+        } else if delta > 0 && row >= last {
+            self.buffer.len()
+        } else {
+            let (target_line, target_sub) =
+                wrap.line_of_row(row.saturating_add_signed(delta).min(last));
+            let target_text = self.buffer.line(target_line);
+            let target_points = self.wrap_points_of(target_line, &target_text);
+            let target_ranges = row_ranges(target_text.len(), &target_points);
+            let tr = target_ranges[target_sub.min(target_ranges.len() - 1)].clone();
+            let row_text = &target_text[tr.clone()];
+            let row_text = row_text.strip_suffix('\r').unwrap_or(row_text);
+            let mut b = byte_at_position(row_text, goal);
+            // 끊긴 화면 줄의 끝은 다음 화면 줄 처음이라, 그 줄 마지막 글자 앞에 선다.
+            if target_sub + 1 < target_ranges.len() && b >= row_text.len() {
+                b = clusters(row_text).last().map_or(0, |c| c.0);
+            }
+            self.buffer.line_start(target_line) + tr.start + b
         };
         Selection {
             anchor: if extend { sel.anchor } else { target },

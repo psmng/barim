@@ -72,6 +72,11 @@ pub struct Buffer {
     newlines: usize,
     /// 마지막으로 물어본 뒤 고친 곳 중 가장 앞 위치 (구문 강조 기억을 버릴 곳).
     changed_from: Option<usize>,
+    /// 마지막으로 물어본 뒤 고친 범위: (가장 앞 위치, 고치지 않은 끝부분 바이트 수).
+    /// 자동 줄바꿈이 바뀐 줄만 다시 세는 데 쓴다.
+    edit_span: Option<(usize, usize)>,
+    /// 고칠 때마다 늘어나는 판 번호 (내용으로 센 것을 기억해 둘 때 쓴다).
+    rev: u64,
 }
 
 /// piece가 이보다 많아지면 `replace_many`가 문서를 한 덩어리로 다시 만든다.
@@ -151,6 +156,8 @@ impl Buffer {
             len,
             newlines,
             changed_from: None,
+            edit_span: None,
+            rev: 0,
         };
         buffer.reindex_from(0);
         buffer
@@ -339,7 +346,7 @@ impl Buffer {
         if text.is_empty() {
             return;
         }
-        self.note_change(offset);
+        self.note_change(offset, offset);
         let bytes = text.as_bytes();
         let start = self.added.len();
         self.added.extend_from_slice(bytes);
@@ -375,7 +382,7 @@ impl Buffer {
         if range.is_empty() {
             return;
         }
-        self.note_change(range.start);
+        self.note_change(range.start, range.end);
         let first = self.split_at(range.start);
         let last = self.split_at(range.end);
         let removed_newlines: usize = self.pieces[first..last].iter().map(|p| p.newlines).sum();
@@ -392,8 +399,8 @@ impl Buffer {
     ///
     /// 지운 글자들을 `edits` 순서대로 이어 붙여 돌려준다 (실행 취소 기록용).
     pub fn replace_many(&mut self, edits: &[(Range<usize>, &str)]) -> String {
-        if let Some((first, _)) = edits.first() {
-            self.note_change(first.start);
+        if let (Some((first, _)), Some((last, _))) = (edits.first(), edits.last()) {
+            self.note_change(first.start, last.end);
         }
         let old = std::mem::take(&mut self.pieces);
         let mut out: Vec<Piece> = Vec::with_capacity(old.len() + 2 * edits.len() + 1);
@@ -446,13 +453,34 @@ impl Buffer {
         for chunk in self.chunks() {
             bytes.extend_from_slice(chunk);
         }
-        let changed_from = self.changed_from;
+        let (changed_from, edit_span, rev) = (self.changed_from, self.edit_span, self.rev);
         *self = Buffer::from_bytes(bytes);
         self.changed_from = changed_from;
+        self.edit_span = edit_span;
+        self.rev = rev;
     }
 
-    fn note_change(&mut self, offset: usize) {
+    /// 고치기 전 문서의 `offset..end`를 고친다.
+    fn note_change(&mut self, offset: usize, end: usize) {
+        self.rev += 1;
         self.changed_from = Some(self.changed_from.map_or(offset, |c| c.min(offset)));
+        // 고친 곳 뒤는 그대로 남는다 (뒤에서 고친 것이 앞의 끝부분을 줄일 뿐).
+        let tail = self.len - end;
+        self.edit_span = Some(match self.edit_span {
+            Some((from, t)) => (from.min(offset), t.min(tail)),
+            None => (offset, tail),
+        });
+    }
+
+    /// 판 번호: 내용이 바뀔 때마다 달라진다.
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    /// 마지막으로 물어본 뒤 고친 범위 (가장 앞 위치, 고치지 않은 끝부분 바이트 수).
+    /// 묻고 나면 비운다.
+    pub fn take_edit_span(&mut self) -> Option<(usize, usize)> {
+        self.edit_span.take()
     }
 
     /// 마지막으로 물어본 뒤 고친 곳 중 가장 앞 위치. 묻고 나면 비운다.

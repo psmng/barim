@@ -16,6 +16,7 @@ use barim::text::highlight::{Highlighter, Kind, Span, Syntax};
 use barim::text::layout::{CELL, DisplayLine, MAX_DRAW_CHARS, position_at};
 use barim::text::search::Searcher;
 use barim::text::vi::{self, Effect, Key, Mode as ViMode, ScrollTo, Vi};
+use barim::text::wrap::{Wrap, row_ranges};
 use barim::text::{Buffer, Editor, Motion, Selection, detect_indent};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, Sel};
@@ -25,6 +26,7 @@ use objc2_app_kit::{
     NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags,
     NSGraphicsContext, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSRectFill,
     NSRectFillUsingOperation, NSRulerView, NSTextField, NSTextInputClient, NSView,
+    NSViewFrameDidChangeNotification,
 };
 use objc2_core_foundation::{
     CFAttributedString, CFDictionary, CFMutableAttributedString, CFRange, CFRetained, CFString,
@@ -40,9 +42,9 @@ use super::fonts::{self, Metrics};
 use super::status_bar::StatusBar;
 use super::{document, prefs, vi_mode};
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound,
-    NSObjectNSThreadPerformAdditions, NSObjectProtocol, NSPoint, NSRange, NSRangePointer, NSRect,
-    NSSize, NSString, NSUInteger, ns_string,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSNotification,
+    NSNotificationCenter, NSObjectNSThreadPerformAdditions, NSObjectProtocol, NSPoint, NSRange,
+    NSRangePointer, NSRect, NSSize, NSString, NSUInteger, ns_string,
 };
 
 /// 새 문서 편집 상태 (설정 반영).
@@ -75,6 +77,8 @@ const CARET_WIDTH: f64 = 2.0;
 const GUTTER_PAD: f64 = 8.0;
 /// 이보다 큰 파일은 구문 강조를 하지 않는다.
 const MAX_HIGHLIGHT_BYTES: usize = 16 << 20;
+/// 이보다 큰 파일은 창 크기를 바꾸는 동안 줄바꿈을 다시 세지 않는다.
+const LIVE_REWRAP_BYTES: usize = 8 << 20;
 
 /// 입력기가 조합 중인 글자 (예: 한글 "하"를 치는 중).
 struct Marked {
@@ -96,6 +100,10 @@ pub struct Ivars {
     content_width: Cell<f64>,
     /// 공백·탭·줄 끝 표시.
     show_whitespace: Cell<bool>,
+    /// 자동 줄바꿈.
+    soft_wrap: Cell<bool>,
+    /// 창 크기를 바꾸는 중이라 미룬 줄바꿈 다시 세기.
+    wrap_pending: Cell<bool>,
     /// ⌥-드래그 박스 선택을 시작한 (줄, 칸). 박스 선택 중이 아니면 없다.
     box_anchor: Cell<Option<(usize, usize)>>,
     /// ⌘-클릭으로 커서를 없앴으면 이어지는 드래그는 무시한다.
@@ -151,6 +159,34 @@ define_class!(
             self.update_frame_size();
         }
 
+        /// 스크롤 뷰 폭이 바뀜: 자동 줄바꿈이면 다시 나눈다. 큰 파일은 창 크기를
+        /// 다 바꾼 뒤에 한 번만.
+        #[unsafe(method(clipFrameChanged:))]
+        fn clip_frame_changed(&self, _note: &NSNotification) {
+            let iv = self.ivars();
+            if !iv.soft_wrap.get() {
+                return;
+            }
+            let big = iv.editor.borrow().buffer().len() > LIVE_REWRAP_BYTES;
+            if big && self.inLiveResize() {
+                iv.wrap_pending.set(true);
+                self.update_frame_size();
+            } else if iv.editor.borrow().wrap().map(Wrap::width) != Some(self.wrap_units()) {
+                self.rewrap();
+            } else {
+                self.update_frame_size();
+            }
+        }
+
+        #[unsafe(method(viewDidEndLiveResize))]
+        fn view_did_end_live_resize(&self) {
+            // SAFETY: NSView의 기본 구현을 부른다.
+            let _: () = unsafe { msg_send![super(self), viewDidEndLiveResize] };
+            if self.ivars().wrap_pending.get() {
+                self.rewrap();
+            }
+        }
+
         /// ⌘=도 글자 크게 (메뉴는 ⌘+만 받는다).
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> Bool {
@@ -199,7 +235,10 @@ define_class!(
             self.ivars().box_anchor.set(None);
             self.ivars().ignore_drag.set(false);
             // ⌥-클릭/드래그: 박스(열) 선택.
-            if flags.contains(NSEventModifierFlags::Option) && clicks == 1 {
+            if flags.contains(NSEventModifierFlags::Option)
+                && clicks == 1
+                && !self.ivars().soft_wrap.get()
+            {
                 let at = self.position_at_event(event);
                 self.ivars().box_anchor.set(Some(at));
                 return self.change(false, |e| e.select_box(at, at));
@@ -597,6 +636,8 @@ impl EditorView {
             syntax: Cell::new(None),
             content_width: Cell::new(0.0),
             show_whitespace: Cell::new(prefs::show_whitespace()),
+            soft_wrap: Cell::new(prefs::soft_wrap()),
+            wrap_pending: Cell::new(false),
             box_anchor: Cell::new(None),
             ignore_drag: Cell::new(false),
             vi: RefCell::new(None),
@@ -618,11 +659,12 @@ impl EditorView {
         iv.marked.replace(None);
         iv.highlighter.replace(None);
         iv.editor.replace(new_editor(buffer));
+        self.fit_ruler();
+        self.set_wrap_width(false);
         if let Some(vi) = iv.vi.borrow_mut().as_mut() {
             *vi = Vi::new();
         }
         self.update_frame_size();
-        self.update_ruler_thickness();
         // 문서 맨 앞으로. scrollPoint(0,0)는 클립 뷰의 여백(줄 번호 폭)을 무시하고
         // 본문 왼쪽을 줄 번호 밑에 숨기므로, 여백을 반영하는 scrollRectToVisible을 쓴다.
         self.scrollRectToVisible(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0)));
@@ -655,10 +697,8 @@ impl EditorView {
     /// 글꼴·탭 너비가 바뀐 뒤 새 측정값으로 다시 그린다.
     pub fn apply_metrics(&self) {
         let iv = self.ivars();
-        // 보던 맨 윗줄을 지킨다 (커서를 따라가지 않는다).
-        let top_line = ((self.visibleRect().origin.y - PAD_Y) / iv.m().line_height)
-            .floor()
-            .max(0.0);
+        // 보던 맨 위 화면 줄을 지킨다 (커서를 따라가지 않는다).
+        let top = self.top_anchor();
         let old = iv.m().char_width;
         iv.metrics.replace(fonts::current());
         let new = iv.m().char_width;
@@ -666,15 +706,128 @@ impl EditorView {
         iv.content_width
             .set(((width - 2.0 * PAD_X).max(0.0) / old * new + 2.0 * PAD_X).ceil());
         self.grow_width_for_caret_line();
+        self.fit_ruler();
+        // 칸 수가 같아도 글자 폭·탭 너비가 바뀌었으니 다시 센다.
+        self.set_wrap_width(true);
         self.update_frame_size();
-        self.update_ruler_thickness();
-        let y = if top_line > 0.0 {
-            PAD_Y + top_line * iv.m().line_height
-        } else {
-            0.0
-        };
-        self.scroll_to_y(y);
+        self.restore_top(top);
         self.refresh(false);
+    }
+
+    /// 맨 위 화면 줄이 시작하는 문서 위치 (맨 위까지 올라가 있으면 None).
+    /// 폭이나 글꼴이 바뀐 뒤 [`Self::restore_top`]으로 그 자리를 다시 맨 위에 둔다.
+    fn top_anchor(&self) -> Option<usize> {
+        let iv = self.ivars();
+        let y = self.visibleRect().origin.y;
+        if y <= 0.0 {
+            return None;
+        }
+        let row = ((y - PAD_Y) / iv.m().line_height).floor().max(0.0) as usize;
+        let (line, sub) = self.row_line(row);
+        let (start, text) = {
+            let editor = iv.editor.borrow();
+            let buffer = editor.buffer();
+            (buffer.line_start(line), buffer.line(line))
+        };
+        let rows = self.line_rows(line, &text);
+        Some(start + rows[sub.min(rows.len() - 1)].start)
+    }
+
+    fn restore_top(&self, anchor: Option<usize>) {
+        let y = anchor.map_or(0.0, |offset| {
+            let (line, start, text) = {
+                let editor = self.ivars().editor.borrow();
+                let buffer = editor.buffer();
+                let line = buffer.line_of_offset(offset.min(buffer.len()));
+                (line, buffer.line_start(line), buffer.line(line))
+            };
+            let rows = self.line_rows(line, &text);
+            let row = self.first_row_of(line) + row_of_byte(&rows, offset.saturating_sub(start));
+            PAD_Y + row as f64 * self.ivars().m().line_height
+        });
+        self.scroll_to_y(y);
+    }
+
+    /// 스크롤 뷰에서 본문이 보이는 폭 (줄 번호 제외).
+    fn clip_width(&self) -> f64 {
+        let Some(scroll) = self.enclosingScrollView() else {
+            return self.frame().size.width;
+        };
+        let clip = scroll.contentView().frame();
+        // 요즘 macOS는 클립 뷰가 줄 번호 눈금자 밑까지 깔린다 (bounds가 음수 x에서 시작).
+        // 눈금자에 가린 만큼 뺀다.
+        let covered = scroll
+            .verticalRulerView()
+            .filter(|_| scroll.rulersVisible())
+            .map_or(0.0, |ruler| {
+                let r = ruler.frame();
+                (r.origin.x + r.size.width - clip.origin.x).clamp(0.0, clip.size.width)
+            });
+        clip.size.width - covered
+    }
+
+    /// 자동 줄바꿈 폭(단위): 보이는 폭에 들어가는 칸 수.
+    fn wrap_units(&self) -> usize {
+        let m = self.ivars().m();
+        let cols = ((self.clip_width() - 2.0 * PAD_X) / m.char_width)
+            .floor()
+            .max(1.0);
+        cols as usize * CELL
+    }
+
+    /// 자동 줄바꿈을 켜고 끈다 (켜면 가로 스크롤이 없다).
+    pub fn set_soft_wrap(&self, on: bool) {
+        let iv = self.ivars();
+        iv.soft_wrap.set(on);
+        if let Some(scroll) = self.enclosingScrollView() {
+            scroll.setHasHorizontalScroller(!on);
+            let clip = scroll.contentView();
+            clip.setPostsFrameChangedNotifications(true);
+            let center = NSNotificationCenter::defaultCenter();
+            // SAFETY: 이 뷰에 정의된 셀렉터, 보내는 쪽은 이 뷰의 클립 뷰.
+            // 같은 관찰자를 두 번 넣지 않게 먼저 뺀다.
+            unsafe {
+                center.removeObserver_name_object(
+                    self,
+                    Some(NSViewFrameDidChangeNotification),
+                    Some(&clip),
+                );
+                if on {
+                    center.addObserver_selector_name_object(
+                        self,
+                        sel!(clipFrameChanged:),
+                        Some(NSViewFrameDidChangeNotification),
+                        Some(&clip),
+                    );
+                }
+            }
+        }
+        self.rewrap();
+    }
+
+    /// 지금 폭으로 줄바꿈을 다시 센다 (꺼져 있으면 끈다).
+    /// 보던 맨 위 화면 줄은 그대로 둔다.
+    fn rewrap(&self) {
+        let top = self.top_anchor();
+        self.set_wrap_width(false);
+        self.update_frame_size();
+        self.restore_top(top);
+        self.refresh(false);
+    }
+
+    /// 편집기의 줄바꿈 폭을 지금 설정과 보이는 폭에 맞춘다. `force`면 폭이 같아도
+    /// 다시 센다 (글꼴, 크기, 탭 너비가 바뀐 때).
+    fn set_wrap_width(&self, force: bool) {
+        let iv = self.ivars();
+        iv.wrap_pending.set(false);
+        let width = iv.soft_wrap.get().then(|| self.wrap_units());
+        let same = iv.editor.borrow().wrap().map(Wrap::width) == width;
+        if force || !same {
+            iv.editor.borrow_mut().set_wrap_width(width);
+        }
+        if width.is_none() {
+            self.grow_width_for_caret_line();
+        }
     }
 
     /// 공백 보기를 켜고 끈다.
@@ -728,8 +881,20 @@ impl EditorView {
 
     /// 줄 번호 자릿수에 맞춰 눈금자 너비를 정한다 (자릿수가 바뀔 때만 바뀜).
     pub fn update_ruler_thickness(&self) {
+        let iv = self.ivars();
+        // 눈금자가 본문을 가리는 폭이 바뀌었으니 다시 접는다.
+        if self.fit_ruler()
+            && iv.soft_wrap.get()
+            && iv.editor.borrow().wrap().map(Wrap::width) != Some(self.wrap_units())
+        {
+            self.rewrap();
+        }
+    }
+
+    /// 줄 번호 자릿수에 맞춰 눈금자 폭을 바꾼다. 바뀌었으면 true (다시 접지는 않는다).
+    fn fit_ruler(&self) -> bool {
         let Some(ruler) = self.ruler() else {
-            return;
+            return false;
         };
         let iv = self.ivars();
         let digits = iv
@@ -741,9 +906,11 @@ impl EditorView {
             .len()
             .max(2);
         let thickness = (digits as f64 * iv.m().char_width + 2.0 * GUTTER_PAD).ceil();
-        if thickness != ruler.ruleThickness() {
+        let changed = thickness != ruler.ruleThickness();
+        if changed {
             ruler.setRuleThickness(thickness);
         }
+        changed
     }
 
     /// 눈금자(`ruler`)에 보이는 줄의 번호를 오른쪽 정렬로 그린다. 커서 줄은 진하게.
@@ -773,9 +940,16 @@ impl EditorView {
             let buffer = editor.buffer();
             (buffer.line_count(), buffer.line_of_offset(editor.head()))
         };
-        let first = ((top_in_editor - PAD_Y) / lh).floor().max(0.0) as usize;
-        let end = ((bottom_in_editor - PAD_Y) / lh).ceil().max(0.0) as usize;
-        let end = end.min(line_count);
+        // 화면 줄 범위 → 문서 줄 범위 (번호는 문서 줄의 첫 화면 줄에만).
+        let first_row = ((top_in_editor - PAD_Y) / lh).floor().max(0.0) as usize;
+        let end_row = ((bottom_in_editor - PAD_Y) / lh).ceil().max(0.0) as usize;
+        let end_row = end_row.min(self.row_total());
+        if first_row >= end_row {
+            return;
+        }
+        let (first, sub) = self.row_line(first_row);
+        let first = if sub > 0 { first + 1 } else { first };
+        let end = (self.row_line(end_row - 1).0 + 1).min(line_count);
         // 눈금자가 뒤집힌 좌표계인지에 따라 글자 방향을 맞춘다.
         let d = if ruler.isFlipped() { -1.0 } else { 1.0 };
         CGContext::set_text_matrix(
@@ -791,7 +965,7 @@ impl EditorView {
         );
 
         for line in first..end {
-            let top = PAD_Y + line as f64 * lh;
+            let top = PAD_Y + self.first_row_of(line) as f64 * lh;
             let baseline_in_editor = NSPoint::new(0.0, top + iv.m().ascent);
             let baseline = ruler
                 .convertPoint_fromView(baseline_in_editor, Some(self))
@@ -920,6 +1094,7 @@ impl EditorView {
             let mut editor = self.ivars().editor.borrow_mut();
             let newline = editor.newline();
             f(&mut editor);
+            editor.sync_wrap();
             if sync && let Some(vi) = self.ivars().vi.borrow_mut().as_mut() {
                 vi.sync(&mut editor);
                 vi.after_change(&editor, edited);
@@ -1082,11 +1257,13 @@ impl EditorView {
 
     fn update_frame_size(&self) {
         let iv = self.ivars();
-        let lines = iv.editor.borrow().buffer().line_count();
-        let size = NSSize::new(
-            iv.content_width.get(),
-            lines as f64 * iv.m().line_height + 2.0 * PAD_Y,
-        );
+        let rows = self.row_total();
+        let width = if iv.soft_wrap.get() {
+            self.clip_width()
+        } else {
+            iv.content_width.get()
+        };
+        let size = NSSize::new(width, rows as f64 * iv.m().line_height + 2.0 * PAD_Y);
         if size != self.frame().size {
             self.setFrameSize(size);
         }
@@ -1095,6 +1272,9 @@ impl EditorView {
     /// 편집한 줄이 지금까지보다 넓으면 가로 스크롤 폭을 늘린다.
     fn grow_width_for_caret_line(&self) {
         let iv = self.ivars();
+        if iv.soft_wrap.get() {
+            return;
+        }
         let units = {
             let editor = iv.editor.borrow();
             let buffer = editor.buffer();
@@ -1132,33 +1312,80 @@ impl EditorView {
         (line, editor.head() - buffer.line_start(line))
     }
 
-    /// 화면용 줄과 CoreText 줄. 커서 줄이면 조합 중인 글자를 끼워 넣는다.
-    fn layout_line(&self, line: usize) -> (DisplayLine, CFRetained<CTLine>) {
+    /// 화면 줄 수 합계 (자동 줄바꿈이 꺼져 있으면 문서 줄 수).
+    fn row_total(&self) -> usize {
+        let editor = self.ivars().editor.borrow();
+        editor
+            .wrap()
+            .map_or(editor.buffer().line_count(), Wrap::total_rows)
+    }
+
+    /// 화면 줄 번호 → (문서 줄, 그 줄 안 몇 번째 화면 줄).
+    fn row_line(&self, row: usize) -> (usize, usize) {
+        let editor = self.ivars().editor.borrow();
+        match editor.wrap() {
+            Some(w) => w.line_of_row(row),
+            None => (row.min(editor.buffer().line_count() - 1), 0),
+        }
+    }
+
+    /// 문서 줄의 첫 화면 줄 번호.
+    fn first_row_of(&self, line: usize) -> usize {
+        self.ivars()
+            .editor
+            .borrow()
+            .wrap()
+            .map_or(line, |w| w.first_row(line))
+    }
+
+    /// 문서 줄 글자(`\n` 제외)를 화면 줄 구간들로.
+    fn line_rows(&self, line: usize, text: &str) -> Vec<std::ops::Range<usize>> {
+        let editor = self.ivars().editor.borrow();
+        match editor.wrap() {
+            Some(_) => row_ranges(text.len(), &editor.wrap_points_of(line, text)),
+            None => {
+                #[allow(clippy::single_range_in_vec_init)] // 화면 줄 하나 = 줄 전체
+                let whole = vec![0..text.len()];
+                whole
+            }
+        }
+    }
+
+    /// 화면 줄 하나의 화면용 줄과 CoreText 줄. 커서가 이 화면 줄에 있으면 조합 중인
+    /// 글자를 끼워 넣는다. `head`는 줄 안 커서 위치 (이 화면 줄에 있을 때만).
+    fn layout_row(&self, row_text: &str, head: Option<usize>) -> (DisplayLine, CFRetained<CTLine>) {
         let iv = self.ivars();
-        let text = iv.editor.borrow().buffer().line(line);
         let marked = iv.marked.borrow();
-        let (head_line, head_byte) = self.head_position();
-        let insert = match &*marked {
-            Some(m) if head_line == line => Some((head_byte, m.text.as_str())),
+        let insert = match (&*marked, head) {
+            (Some(m), Some(at)) => Some((at, m.text.as_str())),
             _ => None,
         };
-        let display = DisplayLine::new(&text, insert);
+        let display = DisplayLine::new(row_text, insert);
         let ct_line = make_line(&display.text, &iv.m().attributes);
         (display, ct_line)
+    }
+
+    /// 커서 자리: (문서 줄, 줄 글자, 화면 줄 구간들, 몇 번째 화면 줄, 줄 안 위치).
+    fn head_row(&self) -> (usize, String, Vec<std::ops::Range<usize>>, usize, usize) {
+        let (line, byte) = self.head_position();
+        let text = self.ivars().editor.borrow().buffer().line(line);
+        let rows = self.line_rows(line, &text);
+        let sub = row_of_byte(&rows, byte);
+        (line, text, rows, sub, byte)
     }
 
     /// 커서 자리의 사각형 (뷰 좌표).
     fn caret_rect(&self) -> NSRect {
         let iv = self.ivars();
-        let (line, byte) = self.head_position();
-        let (display, ct_line) = self.layout_line(line);
+        let (line, text, rows, sub, byte) = self.head_row();
+        let r = rows[sub].clone();
+        let (display, ct_line) = self.layout_row(&text[r.clone()], Some(byte - r.start));
         let marked_caret = iv.marked.borrow().as_ref().map_or(0, |m| m.caret);
-        let x = PAD_X + x_at(&ct_line, display.utf16_at(byte) + marked_caret);
-        let y = PAD_Y + line as f64 * iv.m().line_height;
-        NSRect::new(
-            NSPoint::new(x, y),
-            NSSize::new(CARET_WIDTH, iv.m().line_height),
-        )
+        let x = PAD_X + x_at(&ct_line, display.utf16_at(byte - r.start) + marked_caret);
+        let row = self.first_row_of(line) + sub;
+        let lh = iv.m().line_height;
+        let y = PAD_Y + row as f64 * lh;
+        NSRect::new(NSPoint::new(x, y), NSSize::new(CARET_WIDTH, lh))
     }
 
     /// 커서 줄 안에서의 선택 범위 (UTF-16 시작, 길이). 입력기 보고용.
@@ -1227,16 +1454,24 @@ impl EditorView {
     fn offset_at_event(&self, event: &NSEvent) -> usize {
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
         let iv = self.ivars();
-        let count = iv.editor.borrow().buffer().line_count();
-        let line =
-            (((point.y - PAD_Y) / iv.m().line_height).floor().max(0.0) as usize).min(count - 1);
-        let (display, ct_line) = self.layout_line(line);
+        let row = ((point.y - PAD_Y) / iv.m().line_height).floor().max(0.0) as usize;
+        let (line, sub) = self.row_line(row.min(self.row_total().saturating_sub(1)));
+        let text = iv.editor.borrow().buffer().line(line);
+        let rows = self.line_rows(line, &text);
+        let r = rows[sub.min(rows.len() - 1)].clone();
+        let (display, ct_line) = self.layout_row(&text[r.clone()], None);
         // SAFETY: 유효한 줄.
         let index = unsafe {
             ct_line.string_index_for_position(CGPoint::new((point.x - PAD_X).max(0.0), 0.0))
         };
-        let byte = display.byte_at_utf16(index.max(0) as usize);
-        iv.editor.borrow().buffer().line_start(line) + byte
+        let mut byte = display.byte_at_utf16(index.max(0) as usize);
+        // 끊긴 화면 줄 끝을 누르면 그 줄 마지막 글자 앞에 (끝은 다음 화면 줄 처음이다).
+        if sub + 1 < rows.len() && byte >= r.len() {
+            byte = barim::text::layout::clusters(&text[r.clone()])
+                .last()
+                .map_or(0, |c| c.0);
+        }
+        iv.editor.borrow().buffer().line_start(line) + r.start + byte
     }
 
     /// 마우스 위치의 (줄, 가로 위치). 박스 선택용이라 줄 끝을 넘어간 빈 곳도 센다.
@@ -1275,9 +1510,10 @@ impl EditorView {
             },
         );
 
-        let lh = iv.m().line_height;
+        let m = iv.m();
+        let lh = m.line_height;
         let line_count = iv.editor.borrow().buffer().line_count();
-        let (head_line, _) = self.head_position();
+        let (head_line, head_byte) = self.head_position();
         // vi 노멀·비주얼 모드면 커서는 글자 위의 네모 (줄, 줄 안 위치).
         let block: Option<(usize, usize)> = iv.vi.borrow().as_ref().and_then(|vi| {
             if matches!(vi.mode(), ViMode::Insert) {
@@ -1289,14 +1525,17 @@ impl EditorView {
             let line = buffer.line_of_offset(at);
             Some((line, at - buffer.line_start(line)))
         });
-        let first = ((dirty.origin.y - PAD_Y) / lh).floor().max(0.0) as usize;
-        let end = ((dirty.origin.y + dirty.size.height - PAD_Y) / lh)
+        let total = self.row_total();
+        let first_row = ((dirty.origin.y - PAD_Y) / lh).floor().max(0.0) as usize;
+        let end_row = ((dirty.origin.y + dirty.size.height - PAD_Y) / lh)
             .ceil()
             .max(0.0) as usize;
-        let end = end.min(line_count);
-        if first >= end {
+        let end_row = end_row.min(total);
+        if first_row >= end_row {
             return;
         }
+        let first = self.row_line(first_row).0;
+        let end = self.row_line(end_row - 1).0 + 1;
         // 보이는 줄에 걸친 선택만 (선택은 위치 순이라 이분 탐색으로 찾는다).
         let (visible, primary_head) = {
             let editor = iv.editor.borrow();
@@ -1327,79 +1566,100 @@ impl EditorView {
 
         let mut widest: f64 = 0.0;
         for line in first..end {
-            let top = PAD_Y + line as f64 * lh;
-            let range = iv.editor.borrow().buffer().line_range(line);
-            let (display, ct_line) = self.layout_line(line);
-
-            // 선택 배경
-            selection_color.setFill();
-            for selection in visible.iter().map(Selection::range) {
-                if selection.is_empty()
-                    || selection.start > range.end
-                    || selection.end <= range.start
-                {
+            let (text, line_start) = {
+                let editor = iv.editor.borrow();
+                let buffer = editor.buffer();
+                (buffer.line(line), buffer.line_start(line))
+            };
+            let rows = self.line_rows(line, &text);
+            let base_row = self.first_row_of(line);
+            let head_sub = (line == head_line).then(|| row_of_byte(&rows, head_byte));
+            for (sub, r) in rows.iter().enumerate() {
+                let row = base_row + sub;
+                if row < first_row || row >= end_row {
                     continue;
                 }
-                let a = selection.start.max(range.start) - range.start;
-                let b = selection.end.min(range.end) - range.start;
-                let x0 = x_at(&ct_line, display.utf16_at(a));
-                let mut x1 = x_at(&ct_line, display.utf16_at(b));
-                if selection.end > range.end {
-                    x1 += iv.m().char_width; // 줄바꿈까지 선택됨
-                }
-                NSRectFill(NSRect::new(
-                    NSPoint::new(PAD_X + x0, top),
-                    NSSize::new(x1 - x0, lh),
-                ));
-            }
-
-            // 탭이 많은 줄은 바이트 수로 어림한 폭보다 넓다: 그린 줄 끝까지 스크롤되게.
-            let line_width = x_at(&ct_line, display.text.encode_utf16().count());
-            widest = widest.max(line_width);
-
-            // 글자. 칠할 구간이 없으면 속성의 "컨텍스트 색 사용"으로 여기서 정한 색을 따른다.
-            if !display.text.is_empty() {
-                let colored = match (&palette, spans.get(line - first)) {
-                    (Some(p), Some(line_spans)) if !line_spans.is_empty() => Some(
-                        make_colored_line(&display, line_spans, &iv.m().font, &iv.m().tabs, p),
-                    ),
-                    _ => None,
+                let last_row = sub + 1 == rows.len();
+                let top = PAD_Y + row as f64 * lh;
+                let range = line_start + r.start..line_start + r.end;
+                // 이 화면 줄에 있는 위치인지 (끊는 자리는 다음 화면 줄 처음).
+                let here = |offset: usize| {
+                    (range.start..range.end).contains(&offset) || (last_row && offset == range.end)
                 };
-                NSColor::textColor().set();
-                CGContext::set_text_position(Some(&cg), PAD_X, top + iv.m().ascent);
-                // SAFETY: 현재 그리기 중인 유효한 컨텍스트.
-                unsafe { colored.as_ref().unwrap_or(&ct_line).draw(&cg) };
-            }
-            if iv.show_whitespace.get() {
-                let has_break = line + 1 < line_count;
-                self.draw_whitespace(&cg, &display, &ct_line, top, has_break, dirty);
-            }
+                let head_here = (head_sub == Some(sub)).then(|| head_byte - r.start);
+                let (display, ct_line) = self.layout_row(&text[r.clone()], head_here);
 
-            // 다른 커서들. 주 커서는 조합 중 글자와 함께 따로 그린다.
-            NSColor::textColor().setFill();
-            for sel in &visible {
-                if sel.head != primary_head && (range.start..=range.end).contains(&sel.head) {
-                    let x = PAD_X + x_at(&ct_line, display.utf16_at(sel.head - range.start));
+                // 선택 배경
+                selection_color.setFill();
+                for selection in visible.iter().map(Selection::range) {
+                    if selection.is_empty()
+                        || selection.start > range.end
+                        || selection.end <= range.start
+                    {
+                        continue;
+                    }
+                    let a = selection.start.max(range.start) - range.start;
+                    let b = selection.end.min(range.end) - range.start;
+                    let x0 = x_at(&ct_line, display.utf16_at(a));
+                    let mut x1 = x_at(&ct_line, display.utf16_at(b));
+                    if selection.end > range.end && last_row {
+                        x1 += m.char_width; // 줄바꿈까지 선택됨
+                    }
                     NSRectFill(NSRect::new(
-                        NSPoint::new(x, top),
-                        NSSize::new(CARET_WIDTH, lh),
+                        NSPoint::new(PAD_X + x0, top),
+                        NSSize::new(x1 - x0, lh),
                     ));
                 }
-            }
-            match block {
-                // vi 노멀·비주얼 모드: 주 커서는 네모로.
-                Some((block_line, byte)) if block_line == line => {
-                    self.draw_block_cursor(&display, &ct_line, byte, top);
+
+                // 탭이 많은 줄은 바이트 수로 어림한 폭보다 넓다: 그린 줄 끝까지 스크롤되게.
+                widest = widest.max(x_at(&ct_line, display.text.encode_utf16().count()));
+
+                // 글자. 칠할 구간이 없으면 속성의 "컨텍스트 색 사용"으로 여기서 정한 색을 따른다.
+                if !display.text.is_empty() {
+                    let colored = match (&palette, spans.get(line - first)) {
+                        (Some(p), Some(line_spans)) if !line_spans.is_empty() => {
+                            let row_spans = spans_in_row(line_spans, r);
+                            Some(make_colored_line(&display, &row_spans, &m.font, &m.tabs, p))
+                        }
+                        _ => None,
+                    };
+                    NSColor::textColor().set();
+                    CGContext::set_text_position(Some(&cg), PAD_X, top + m.ascent);
+                    // SAFETY: 현재 그리기 중인 유효한 컨텍스트.
+                    unsafe { colored.as_ref().unwrap_or(&ct_line).draw(&cg) };
                 }
-                Some(_) => {}
-                None if line == head_line => {
-                    self.draw_caret_decorations(&display, &ct_line, top);
+                if iv.show_whitespace.get() {
+                    let has_break = last_row && line + 1 < line_count;
+                    self.draw_whitespace(&cg, &display, &ct_line, top, has_break, dirty);
                 }
-                None => {}
+
+                // 다른 커서들. 주 커서는 조합 중 글자와 함께 따로 그린다.
+                NSColor::textColor().setFill();
+                for sel in &visible {
+                    if sel.head != primary_head && here(sel.head) {
+                        let x = PAD_X + x_at(&ct_line, display.utf16_at(sel.head - range.start));
+                        NSRectFill(NSRect::new(
+                            NSPoint::new(x, top),
+                            NSSize::new(CARET_WIDTH, lh),
+                        ));
+                    }
+                }
+                match block {
+                    // vi 노멀·비주얼 모드: 주 커서는 네모로.
+                    Some((block_line, byte)) if block_line == line && here(line_start + byte) => {
+                        self.draw_block_cursor(&display, &ct_line, byte - r.start, top);
+                    }
+                    Some(_) => {}
+                    None => {
+                        if let Some(byte) = head_here {
+                            self.draw_caret_decorations(&display, &ct_line, byte, top);
+                        }
+                    }
+                }
             }
         }
-        let width = (widest + 2.0 * PAD_X + iv.m().char_width).ceil();
-        if width > iv.content_width.get() {
+        let width = (widest + 2.0 * PAD_X + m.char_width).ceil();
+        if !iv.soft_wrap.get() && width > iv.content_width.get() {
             iv.content_width.set(width);
             // 그리는 중에는 크기를 바꾸지 않는다: 다음 차례에.
             // SAFETY: 이 뷰에 정의된 인자 없는 셀렉터.
@@ -1510,10 +1770,16 @@ impl EditorView {
     }
 
     /// 조합 중인 글자 밑줄과 커서.
-    fn draw_caret_decorations(&self, display: &DisplayLine, ct_line: &CTLine, top: f64) {
+    fn draw_caret_decorations(
+        &self,
+        display: &DisplayLine,
+        ct_line: &CTLine,
+        byte: usize,
+        top: f64,
+    ) {
         let iv = self.ivars();
         let lh = iv.m().line_height;
-        let start = display.utf16_at(self.head_position().1);
+        let start = display.utf16_at(byte);
         let marked = iv.marked.borrow();
         NSColor::textColor().setFill();
         if let Some(m) = &*marked {
@@ -1531,6 +1797,23 @@ impl EditorView {
             NSSize::new(CARET_WIDTH, lh),
         ));
     }
+}
+
+/// 위치가 들어 있는 화면 줄 번호 (끊는 자리는 다음 화면 줄 처음).
+fn row_of_byte(rows: &[std::ops::Range<usize>], byte: usize) -> usize {
+    rows.partition_point(|r| r.start <= byte).saturating_sub(1)
+}
+
+/// 줄의 강조 구간 중 화면 줄 `row`에 걸친 것을 화면 줄 기준으로.
+fn spans_in_row(spans: &[Span], row: &std::ops::Range<usize>) -> Vec<Span> {
+    spans
+        .iter()
+        .filter(|s| s.range.start < row.end && s.range.end > row.start)
+        .map(|s| Span {
+            range: s.range.start.max(row.start) - row.start..s.range.end.min(row.end) - row.start,
+            kind: s.kind,
+        })
+        .collect()
 }
 
 /// 두 사각형의 겹치는 부분 (안 겹치면 크기 0).
@@ -1699,11 +1982,12 @@ pub(super) fn measure_width(text: &str, attributes: &CFDictionary<CFString, CFTy
 // ── vi 모드 ────────────────────────────────────────────
 
 /// vi가 쓰는 플랫폼 기능: 클립보드, 보이는 줄.
-struct ViewHost<'a> {
-    view: &'a EditorView,
+struct ViewHost {
+    /// 보이는 문서 줄. 편집기를 빌린 채로 vi가 물으므로 미리 센다.
+    visible: std::ops::Range<usize>,
 }
 
-impl vi::Host for ViewHost<'_> {
+impl vi::Host for ViewHost {
     fn clipboard(&mut self) -> Option<String> {
         // SAFETY: AppKit이 정의한 상수를 읽기만 한다.
         let kind = unsafe { NSPasteboardTypeString };
@@ -1717,14 +2001,27 @@ impl vi::Host for ViewHost<'_> {
     }
 
     fn visible_lines(&self) -> std::ops::Range<usize> {
-        let iv = self.view.ivars();
-        let rect = self.view.visibleRect();
+        self.visible.clone()
+    }
+}
+
+impl EditorView {
+    /// 화면에 다 보이는 문서 줄 (편집기를 빌리므로 편집 중에는 부르지 않는다).
+    fn visible_lines(&self) -> std::ops::Range<usize> {
+        let iv = self.ivars();
+        let rect = self.visibleRect();
         let lh = iv.m().line_height;
         let first = ((rect.origin.y - PAD_Y) / lh).ceil().max(0.0) as usize;
         let last = ((rect.origin.y + rect.size.height - PAD_Y) / lh)
             .floor()
             .max(0.0) as usize;
-        first..last.max(first + 1)
+        let last = last.max(first + 1);
+        // 자동 줄바꿈이면 화면 줄을 문서 줄로 (반쯤 걸린 첫 줄은 다음 줄부터).
+        let (first_line, sub) = self.row_line(first);
+        let first_line = if sub > 0 { first_line + 1 } else { first_line };
+        let (last_line, _) = self.row_line(last.saturating_sub(1));
+        let first_line = first_line.min(last_line);
+        first_line..last_line + 1
     }
 }
 
@@ -1862,8 +2159,9 @@ impl EditorView {
             return;
         };
         let mut effect = Effect::None;
+        let visible = self.visible_lines();
         self.apply_edit(true, false, |editor| {
-            let mut host = ViewHost { view: self };
+            let mut host = ViewHost { visible };
             effect = vi_mode::with_shared(|sh| {
                 let before = sh.options.clone();
                 let effect = vi.key(sh, editor, &mut host, key);
@@ -1933,7 +2231,7 @@ impl EditorView {
         let max = (self.frame().size.height - visible.size.height).max(0.0);
         let y = y.clamp(0.0, max);
         if let Some(clip) = self.enclosingScrollView().map(|s| s.contentView()) {
-            clip.scrollToPoint(NSPoint::new(visible.origin.x, y));
+            clip.scrollToPoint(NSPoint::new(clip.bounds().origin.x, y));
             if let Some(scroll) = self.enclosingScrollView() {
                 scroll.reflectScrolledClipView(&clip);
             }

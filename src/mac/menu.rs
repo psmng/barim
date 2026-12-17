@@ -121,6 +121,7 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
             Some(("기본 크기", sel!(makeTextStandardSize:), "0")),
             Some(("글꼴…", sel!(showFonts:), "t")),
             None,
+            Some(("자동 줄바꿈", sel!(toggleSoftWrap:), "")),
             Some(("공백 보기", sel!(toggleWhitespace:), "")),
         ],
     );
