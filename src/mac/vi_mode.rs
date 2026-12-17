@@ -57,6 +57,7 @@ fn load_options() -> Options {
     o.smartcase = d.boolForKey(&key("vi.smartcase"));
     o.clipboard = d.boolForKey(&key("vi.clipboard"));
     o.expandtab = d.boolForKey(&key("vi.expandtab"));
+    o.indent_set = d.boolForKey(&key("vi.indentSet"));
     o.shiftwidth = usize::try_from(d.integerForKey(&key("vi.shiftwidth")))
         .ok()
         .filter(|n| (1..=16).contains(n))
@@ -72,6 +73,7 @@ pub fn save_options(o: &Options) {
     d.setBool_forKey(o.smartcase, &key("vi.smartcase"));
     d.setBool_forKey(o.clipboard, &key("vi.clipboard"));
     d.setBool_forKey(o.expandtab, &key("vi.expandtab"));
+    d.setBool_forKey(o.indent_set, &key("vi.indentSet"));
     d.setInteger_forKey(o.shiftwidth as isize, &key("vi.shiftwidth"));
 }
 

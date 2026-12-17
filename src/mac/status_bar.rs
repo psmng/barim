@@ -8,7 +8,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, ns_string};
 /// 상태 표시줄 높이 (포인트).
 pub const HEIGHT: f64 = 20.0;
 const PAD: f64 = 8.0;
-const RIGHT_WIDTH: f64 = 220.0;
+const RIGHT_WIDTH: f64 = 280.0;
 
 pub struct StatusBar {
     pub view: Retained<NSView>,

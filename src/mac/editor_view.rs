@@ -40,8 +40,9 @@ use super::fonts::{self, Metrics};
 use super::status_bar::StatusBar;
 use super::{document, prefs, vi_mode};
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSObjectProtocol, NSPoint,
-    NSRange, NSRangePointer, NSRect, NSSize, NSString, NSUInteger, ns_string,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound,
+    NSObjectNSThreadPerformAdditions, NSObjectProtocol, NSPoint, NSRange, NSRangePointer, NSRect,
+    NSSize, NSString, NSUInteger, ns_string,
 };
 
 /// 새 문서 편집 상태 (설정 반영).
@@ -142,6 +143,12 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, dirty: NSRect) {
             self.draw(dirty);
+        }
+
+        /// 그리다가 넓은 줄을 만나 미룬 크기 맞추기.
+        #[unsafe(method(updateFrameSize:))]
+        fn update_frame_size_later(&self, _arg: Option<&AnyObject>) {
+            self.update_frame_size();
         }
 
         /// ⌘=도 글자 크게 (메뉴는 ⌘+만 받는다).
@@ -620,6 +627,7 @@ impl EditorView {
         // 본문 왼쪽을 줄 번호 밑에 숨기므로, 여백을 반영하는 scrollRectToVisible을 쓴다.
         self.scrollRectToVisible(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0)));
         self.setNeedsDisplay(true);
+        self.update_status();
     }
 
     /// 구문 강조 언어를 정한다 (None이면 끈다). 아주 큰 파일은 칠하지 않는다:
@@ -647,6 +655,10 @@ impl EditorView {
     /// 글꼴·탭 너비가 바뀐 뒤 새 측정값으로 다시 그린다.
     pub fn apply_metrics(&self) {
         let iv = self.ivars();
+        // 보던 맨 윗줄을 지킨다 (커서를 따라가지 않는다).
+        let top_line = ((self.visibleRect().origin.y - PAD_Y) / iv.m().line_height)
+            .floor()
+            .max(0.0);
         let old = iv.m().char_width;
         iv.metrics.replace(fonts::current());
         let new = iv.m().char_width;
@@ -656,7 +668,13 @@ impl EditorView {
         self.grow_width_for_caret_line();
         self.update_frame_size();
         self.update_ruler_thickness();
-        self.refresh(true);
+        let y = if top_line > 0.0 {
+            PAD_Y + top_line * iv.m().line_height
+        } else {
+            0.0
+        };
+        self.scroll_to_y(y);
+        self.refresh(false);
     }
 
     /// 공백 보기를 켜고 끈다.
@@ -1307,6 +1325,7 @@ impl EditorView {
             NSColor::unemphasizedSelectedTextBackgroundColor()
         };
 
+        let mut widest: f64 = 0.0;
         for line in first..end {
             let top = PAD_Y + line as f64 * lh;
             let range = iv.editor.borrow().buffer().line_range(line);
@@ -1333,6 +1352,10 @@ impl EditorView {
                     NSSize::new(x1 - x0, lh),
                 ));
             }
+
+            // 탭이 많은 줄은 바이트 수로 어림한 폭보다 넓다: 그린 줄 끝까지 스크롤되게.
+            let line_width = x_at(&ct_line, display.text.encode_utf16().count());
+            widest = widest.max(line_width);
 
             // 글자. 칠할 구간이 없으면 속성의 "컨텍스트 색 사용"으로 여기서 정한 색을 따른다.
             if !display.text.is_empty() {
@@ -1374,6 +1397,19 @@ impl EditorView {
                 }
                 None => {}
             }
+        }
+        let width = (widest + 2.0 * PAD_X + iv.m().char_width).ceil();
+        if width > iv.content_width.get() {
+            iv.content_width.set(width);
+            // 그리는 중에는 크기를 바꾸지 않는다: 다음 차례에.
+            // SAFETY: 이 뷰에 정의된 인자 없는 셀렉터.
+            unsafe {
+                self.performSelectorOnMainThread_withObject_waitUntilDone(
+                    sel!(updateFrameSize:),
+                    None,
+                    false,
+                )
+            };
         }
     }
 

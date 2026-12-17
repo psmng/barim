@@ -937,6 +937,19 @@ fn whole_line_selection_from_outside_keeps_next_line() {
 }
 
 #[test]
+fn shift_follows_document_indent_until_set() {
+    let mut t = T::new("a\n    b");
+    t.ed.set_indent_unit("    ");
+    t.feed(">>");
+    assert_eq!(t.text(), "    a\n    b");
+    t.feed("j<<");
+    assert_eq!(t.text(), "    a\nb");
+    // :set et sw=2 이후로는 vi 설정대로
+    t.feed(":set et sw=2<CR>k>>");
+    assert_eq!(t.text(), "      a\nb");
+}
+
+#[test]
 fn substitute_commands() {
     // 이 줄 첫 번째만 / g
     let (text, _) = run("a a a\na a", ":s/a/b/<CR>");
