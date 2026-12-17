@@ -812,6 +812,10 @@ fn fuzz_keys() {
             t.ed.set_auto_indent(true);
             log.push_str("[ai]");
         }
+        if rnd(3) == 0 {
+            t.ed.set_wrap_width(Some(5 * crate::text::layout::CELL));
+            log.push_str("[wrap]");
+        }
         // 가끔 여러 곳 선택으로 시작
         if rnd(4) == 0 && t.ed.buffer().len() > 4 {
             let len = t.ed.buffer().len();
@@ -891,6 +895,10 @@ fn fuzz_keys() {
                     t.vi.after_change(&t.ed, true);
                 } else {
                     t.feed(k);
+                }
+                t.ed.sync_wrap();
+                if let Some(w) = t.ed.wrap() {
+                    assert_eq!(w, &crate::text::wrap::Wrap::new(t.ed.buffer(), w.width()));
                 }
                 let b = t.ed.buffer();
                 assert!(t.vi.cursor(&t.ed) <= b.len());
