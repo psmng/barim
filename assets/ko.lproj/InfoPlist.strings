@@ -1,0 +1,10 @@
+/* 파일 종류 이름의 한국어 (Info.plist의 영어 이름이 키). */
+"Text" = "텍스트";
+"All Files" = "모든 파일";
+"Rust Source" = "Rust 소스";
+"Go Source" = "Go 소스";
+"Kotlin Source" = "Kotlin 소스";
+"Gradle Script" = "Gradle 스크립트";
+"TypeScript Source" = "TypeScript 소스";
+"JSX Source" = "JSX 소스";
+"Configuration File" = "설정 파일";

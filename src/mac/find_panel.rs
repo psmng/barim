@@ -147,7 +147,7 @@ impl FindPanel {
         // SAFETY: 위와 같다.
         let regex_box = unsafe {
             NSButton::checkboxWithTitle_target_action(
-                &NSString::from_str(barim::tr!("정규식", "Regular Expression")),
+                &NSString::from_str(barim::tr!("정규식", "Regex")),
                 None,
                 None,
                 mtm,

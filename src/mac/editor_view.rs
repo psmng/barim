@@ -1571,8 +1571,9 @@ impl EditorView {
         NSRect::new(NSPoint::new(x, y), NSSize::new(CARET_WIDTH, lh))
     }
 
-    /// 문서 오프셋 자리의 폭 0 사각형 (뷰 좌표). 조합 중인 글자는 넣지 않는다.
-    fn offset_rect(&self, offset: usize) -> NSRect {
+    /// 문서 오프셋에서 시작하는 글자 묶음이 그려진 사각형 (뷰 좌표). 줄 끝(줄바꿈
+    /// 자리)이면 글자 하나 폭.
+    fn char_rect(&self, offset: usize) -> NSRect {
         let iv = self.ivars();
         let (line, byte) = {
             let editor = iv.editor.borrow();
@@ -1586,11 +1587,31 @@ impl EditorView {
         let rows = self.line_rows(line, &text);
         let sub = row_of_byte(&rows, byte);
         let r = rows[sub].clone();
-        let (display, ct_line) = self.layout_row(&text[r.clone()], None);
-        let x = PAD_X + x_at(&ct_line, display.utf16_at(byte - r.start));
+        let row_text = &text[r.clone()];
+        let local = byte - r.start;
+        let (display, ct_line) = self.layout_row(row_text, None);
+        let x0 = x_at(&ct_line, display.utf16_at(local));
+        let end = barim::text::layout::clusters(row_text)
+            .find(|c| c.0 == local)
+            .map(|c| c.1);
+        let width = match end {
+            Some(end) => x_at(&ct_line, display.utf16_at(end)) - x0,
+            None => iv.m().char_width,
+        };
         let lh = iv.m().line_height;
         let y = PAD_Y + (self.first_row_of(line) + sub) as f64 * lh;
-        NSRect::new(NSPoint::new(x, y), NSSize::new(0.0, lh))
+        NSRect::new(NSPoint::new(PAD_X + x0, y), NSSize::new(width.max(1.0), lh))
+    }
+
+    /// 앞 글자의 시작 (문서 처음이면 None).
+    fn prev_boundary(&self, offset: usize) -> Option<usize> {
+        let editor = self.ivars().editor.borrow();
+        let buffer = editor.buffer();
+        let mut at = offset.min(buffer.len()).checked_sub(1)?;
+        while !buffer.is_char_boundary(at) {
+            at -= 1;
+        }
+        Some(at)
     }
 
     /// 커서 줄 안에서의 선택 범위 (UTF-16 시작, 길이). 입력기 보고용.

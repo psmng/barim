@@ -58,12 +58,8 @@ define_class!(
             if prefs::restore_session() {
                 restore::reopen_session(mtm);
             }
-            // `barim 파일…` 로 실행하면 그 파일들을 탭으로 연다. (-로 시작하는 건 시스템 인자)
-            let mut paths: Vec<PathBuf> = std::env::args_os()
-                .skip(1)
-                .filter(|a| !a.to_string_lossy().starts_with('-'))
-                .map(PathBuf::from)
-                .collect();
+            // `barim 파일…` 로 실행하면 그 파일들을 탭으로 연다 (시스템 인자는 뺀다).
+            let mut paths = barim::session::file_args(std::env::args_os().skip(1));
             paths.append(&mut self.ivars().pending.take());
             self.ivars().launched.set(true);
             for path in &paths {

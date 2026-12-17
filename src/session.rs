@@ -179,6 +179,26 @@ pub fn process_alive(pid: u32) -> bool {
     io::Error::last_os_error().raw_os_error() == Some(1)
 }
 
+/// 실행 인자 중 열 파일들. `-이름 값` 꼴 시스템 인자(`-AppleLanguages '(en)'`,
+/// `-NSDocumentRevisionsDebugMode YES`)는 값까지, Finder가 붙이던 `-psn_…`와
+/// `--version` 같은 것은 그 하나만 뺀다.
+pub fn file_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy();
+        if text.starts_with("--") || text.starts_with("-psn_") {
+            continue;
+        }
+        if text.starts_with('-') && text.len() > 1 {
+            args.next();
+            continue;
+        }
+        files.push(PathBuf::from(arg));
+    }
+    files
+}
+
 /// 끝날 때 열려 있던 창 하나 (탭 묶음).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowState {
@@ -335,6 +355,30 @@ mod tests {
         assert_eq!(temps, ["40-1.tmp"]);
         assert!(process_alive(std::process::id()));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_args_skip_system_options() {
+        let args = [
+            "a.txt",
+            "-AppleLanguages",
+            "(en)",
+            "-psn_0_1234",
+            "--version",
+            "가 나.rs",
+            "-NSDocumentRevisionsDebugMode",
+            "YES",
+            "-",
+        ]
+        .map(std::ffi::OsString::from);
+        assert_eq!(
+            file_args(args),
+            [
+                PathBuf::from("a.txt"),
+                PathBuf::from("가 나.rs"),
+                PathBuf::from("-")
+            ]
+        );
     }
 
     #[test]

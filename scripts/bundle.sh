@@ -42,6 +42,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/$NAME"
 sed "s/@VERSION@/$VERSION/g" assets/Info.plist > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
+cp -R assets/ko.lproj "$APP/Contents/Resources/"
 
 # 3) 아이콘: assets/icon.png(1024) → 크기별 PNG → icns (macOS 기본 도구 sips, iconutil)
 ICONSET=target/release/$NAME.iconset

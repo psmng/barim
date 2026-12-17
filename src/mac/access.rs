@@ -38,11 +38,10 @@ impl EditorView {
         let fresh = {
             let editor = iv.editor.borrow();
             let buffer = editor.buffer();
-            let caret_line = buffer.line_of_offset(editor.head());
             match iv.access.borrow().as_ref() {
                 Some(a) => {
                     a.text.rev == buffer.rev()
-                        && !access::needs_recenter(&a.text.lines, buffer.line_count(), caret_line)
+                        && !access::needs_recenter(&a.text.range, buffer.len(), editor.head())
                 }
                 None => false,
             }
@@ -51,8 +50,7 @@ impl EditorView {
             let text = {
                 let editor = iv.editor.borrow();
                 let buffer = editor.buffer();
-                let caret_line = buffer.line_of_offset(editor.head());
-                AccessText::new(buffer, access::window_lines(buffer, caret_line))
+                AccessText::new(buffer, access::window(buffer, editor.head()))
             };
             let ns = NSString::from_str(&text.text);
             iv.access.replace(Some(Access { text, ns }));
@@ -136,47 +134,65 @@ impl EditorView {
         NSAttributedString::from_nsstring(&self.ax_string(range))
     }
 
-    /// UTF-16 위치의 글자 하나 범위 (대리 쌍이면 2).
+    /// UTF-16 위치의 글자 하나 범위 (조합형 한글, 이모지 묶음은 통째로).
     pub(super) fn ax_range_for_index(&self, index: isize) -> NSRange {
-        let a = self.access();
-        let start = a.text.to_doc(index.max(0) as usize);
-        let local = start - a.text.base;
-        let len = a.text.text[local..]
-            .chars()
-            .next()
-            .map_or(0, char::len_utf16);
-        NSRange::new(a.text.to16(start), len)
+        ns_range(self.access().text.cluster16(index.max(0) as usize))
     }
 
     /// 보이는 줄의 범위.
     pub(super) fn ax_visible_range(&self) -> NSRange {
         let lines = self.visible_lines();
+        let (start, end) = {
+            let editor = self.ivars().editor.borrow();
+            let buffer = editor.buffer();
+            let last = lines.end.clamp(1, buffer.line_count()) - 1;
+            (
+                buffer.line_start(lines.start.min(last)),
+                buffer.line_range(last).end,
+            )
+        };
         let a = self.access();
-        let first = lines.start.clamp(a.text.lines.start, a.text.lines.end - 1);
-        let last = lines.end.clamp(first + 1, a.text.lines.end);
-        let start = a.text.line_range16(first - a.text.lines.start).start;
-        let end = a.text.line_range16(last - 1 - a.text.lines.start).end;
-        ns_range(start..end)
+        ns_range(a.text.to16(start)..a.text.to16(end))
     }
 
     /// 범위가 화면에 놓인 사각형 (화면 좌표). 여러 화면 줄이면 그 줄들 전체 폭.
+    /// 줄 끝 글자까지 든 범위는 그 줄에서 끝난다 (다음 줄 처음까지 넓히지 않는다).
     pub(super) fn ax_frame_for_range(&self, range: NSRange) -> NSRect {
-        let (start, end) = {
+        let (first, last) = {
             let a = self.access();
             let r = range_of(range);
-            (a.text.to_doc(r.start), a.text.to_doc(r.end))
+            let start = a.text.to_doc(r.start);
+            let end = a.text.to_doc(r.end.max(r.start));
+            // 마지막 글자의 시작.
+            let last = if end > start {
+                let mut at = end - 1;
+                while !a.text.text.is_char_boundary(at - a.text.base) {
+                    at -= 1;
+                }
+                at
+            } else {
+                start
+            };
+            (start, last)
         };
-        let from = self.offset_rect(start);
-        let to = self.offset_rect(end);
-        let rect = if from.origin.y == to.origin.y {
-            let width = (to.origin.x - from.origin.x).max(self.ivars().m().char_width);
-            NSRect::new(from.origin, NSSize::new(width, from.size.height))
+        let from = self.char_rect(first);
+        let rect = if last == first {
+            from
         } else {
-            let bottom = to.origin.y + to.size.height;
-            NSRect::new(
-                NSPoint::new(0.0, from.origin.y),
-                NSSize::new(self.bounds().size.width, bottom - from.origin.y),
-            )
+            let to = self.char_rect(last);
+            if from.origin.y == to.origin.y {
+                let right = to.origin.x + to.size.width;
+                NSRect::new(
+                    from.origin,
+                    NSSize::new(right - from.origin.x, from.size.height),
+                )
+            } else {
+                let bottom = to.origin.y + to.size.height;
+                NSRect::new(
+                    NSPoint::new(0.0, from.origin.y),
+                    NSSize::new(self.bounds().size.width, bottom - from.origin.y),
+                )
+            }
         };
         let in_window = self.convertRect_toView(rect, None);
         match self.window() {
@@ -191,7 +207,16 @@ impl EditorView {
             return NSRange::new(0, 0);
         };
         let in_view = self.convertPoint_fromView(window.convertPointFromScreen(point), None);
-        let offset = self.offset_at_point(in_view);
+        // 마우스 커서 자리는 가까운 글자 경계라, 글자 오른쪽 절반을 누르면 다음 글자다.
+        // 그 경계가 점보다 오른쪽이고 같은 화면 줄에 앞 글자가 있으면 앞 글자.
+        let mut offset = self.offset_at_point(in_view);
+        let here = self.char_rect(offset);
+        if here.origin.x > in_view.x
+            && let Some(prev) = self.prev_boundary(offset)
+            && self.char_rect(prev).origin.y == here.origin.y
+        {
+            offset = prev;
+        }
         let index = self.access().text.to16(offset) as isize;
         self.ax_range_for_index(index)
     }
