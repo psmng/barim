@@ -5,6 +5,7 @@ mod codec;
 mod document;
 mod editor_view;
 mod find_panel;
+mod fonts;
 mod line_numbers;
 mod mapper;
 mod menu;

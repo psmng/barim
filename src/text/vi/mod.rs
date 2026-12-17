@@ -1855,7 +1855,8 @@ impl Vi {
                     let w = match ch {
                         ' ' => 1,
                         '\t' => {
-                            crate::text::layout::TAB_WIDTH - cols % crate::text::layout::TAB_WIDTH
+                            crate::text::layout::tab_width()
+                                - cols % crate::text::layout::tab_width()
                         }
                         _ => break,
                     };

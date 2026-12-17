@@ -16,6 +16,8 @@ use super::search::Searcher;
 
 mod lines;
 
+pub use lines::detect_indent;
+
 /// 커서 이동 종류.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Motion {

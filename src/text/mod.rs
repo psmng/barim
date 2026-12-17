@@ -14,4 +14,4 @@ pub mod search;
 pub mod vi;
 
 pub use buffer::Buffer;
-pub use editor::{Editor, Motion, Selection};
+pub use editor::{Editor, Motion, Selection, detect_indent};
