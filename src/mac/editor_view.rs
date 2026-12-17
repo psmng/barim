@@ -194,12 +194,13 @@ define_class!(
             drop::open_pending(self.mtm());
         }
 
-        /// 스크롤 뷰 폭이 바뀜: 자동 줄바꿈이면 다시 나눈다. 큰 파일은 창 크기를
-        /// 다 바꾼 뒤에 한 번만.
+        /// 스크롤 뷰 크기가 바뀜: 뷰가 보이는 곳을 채우게 하고, 자동 줄바꿈이면 다시
+        /// 나눈다. 큰 파일은 창 크기를 다 바꾼 뒤에 한 번만.
         #[unsafe(method(clipFrameChanged:))]
         fn clip_frame_changed(&self, _note: &NSNotification) {
             let iv = self.ivars();
             if !iv.soft_wrap.get() {
+                self.update_frame_size();
                 return;
             }
             let big = iv.editor.borrow().buffer().len() > LIVE_REWRAP_BYTES;
@@ -842,14 +843,12 @@ impl EditorView {
                     Some(NSViewFrameDidChangeNotification),
                     Some(&clip),
                 );
-                if on {
-                    center.addObserver_selector_name_object(
-                        self,
-                        sel!(clipFrameChanged:),
-                        Some(NSViewFrameDidChangeNotification),
-                        Some(&clip),
-                    );
-                }
+                center.addObserver_selector_name_object(
+                    self,
+                    sel!(clipFrameChanged:),
+                    Some(NSViewFrameDidChangeNotification),
+                    Some(&clip),
+                );
             }
         }
         self.rewrap();
@@ -1171,7 +1170,12 @@ impl EditorView {
             self.update_frame_size();
             self.update_ruler_thickness();
             if let Some(window) = self.window() {
-                window.setDocumentEdited(self.ivars().editor.borrow().is_modified());
+                // 문서 쪽 사정(지워진 파일 등)도 본다.
+                let dirty = document::for_editor(self).map_or_else(
+                    || self.ivars().editor.borrow().is_modified(),
+                    |doc| doc.is_dirty(),
+                );
+                window.setDocumentEdited(dirty);
             }
         }
         self.refresh(true);
@@ -1308,12 +1312,18 @@ impl EditorView {
     fn update_frame_size(&self) {
         let iv = self.ivars();
         let rows = self.row_total();
+        let clip_width = self.clip_width();
         let width = if iv.soft_wrap.get() {
-            self.clip_width()
+            clip_width
         } else {
-            iv.content_width.get()
+            iv.content_width.get().max(clip_width)
         };
-        let size = NSSize::new(width, rows as f64 * iv.m().line_height + 2.0 * PAD_Y);
+        // 글이 짧아도 보이는 곳을 다 채운다 (빈 곳 클릭, 파일 끌어다 놓기).
+        let clip_height = self
+            .enclosingScrollView()
+            .map_or(0.0, |s| s.contentView().frame().size.height);
+        let height = (rows as f64 * iv.m().line_height + 2.0 * PAD_Y).max(clip_height);
+        let size = NSSize::new(width, height);
         if size != self.frame().size {
             self.setFrameSize(size);
         }
