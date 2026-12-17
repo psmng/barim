@@ -69,6 +69,11 @@ const MAX_LINE: usize = 64 * 1024;
 const STRIDE: usize = 64;
 
 impl Syntax {
+    /// 줄 주석 표시 (주석 토글용). 없으면 None.
+    pub fn line_comment(&self) -> Option<&'static str> {
+        self.line_comments.first().copied()
+    }
+
     /// 파일 이름(확장자)으로 언어를 고른다.
     pub fn for_path(path: &Path) -> Option<&'static Syntax> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();

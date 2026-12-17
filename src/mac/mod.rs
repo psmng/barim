@@ -8,6 +8,7 @@ mod find_panel;
 mod line_numbers;
 mod mapper;
 mod menu;
+mod prefs;
 mod recent_menu;
 mod status_bar;
 mod vi_mode;

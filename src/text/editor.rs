@@ -14,6 +14,8 @@ use super::history::{self, Change, Cursors, Edit, History, Kind, Replacement, Sp
 use super::layout::{byte_at_position, clusters, is_extending, position_at};
 use super::search::Searcher;
 
+mod lines;
+
 /// 커서 이동 종류.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Motion {
@@ -76,6 +78,10 @@ pub struct Editor {
     history: History,
     /// 이 문서의 줄바꿈 ("\n" 또는 "\r\n"). 첫 줄을 보고 정한다.
     newline: &'static str,
+    /// 줄을 바꿀 때 윗줄 들여쓰기를 따른다.
+    auto_indent: bool,
+    /// 들여쓰기 한 단계 (탭 또는 공백들).
+    indent_unit: String,
 }
 
 /// `\r\n`, `\r`, `\n`을 모두 `newline`으로 바꾼다.
@@ -157,6 +163,8 @@ impl Editor {
             primary: 0,
             history: History::default(),
             newline,
+            auto_indent: false,
+            indent_unit: "\t".to_string(),
         }
     }
 
@@ -209,6 +217,8 @@ impl Editor {
             }
             Change::Spans(r) if forward => self.apply_to_buffer(&r.forward()),
             Change::Spans(r) => self.apply_to_buffer(&r.backward()),
+            Change::Newline { to, .. } if forward => self.newline = to,
+            Change::Newline { from, .. } => self.newline = from,
             Change::Group(changes) if forward => {
                 for c in changes {
                     self.apply_change(c, true);
@@ -1034,11 +1044,6 @@ impl Editor {
         count
     }
 
-    /// 이 문서의 줄바꿈 방식("\n" 또는 "\r\n")으로 줄을 바꾼다.
-    pub fn insert_newline(&mut self) {
-        self.insert(self.newline);
-    }
-
     /// 선택이 하나라도 있으면 선택들만 지우고 (박스 선택의 짧은 줄에 있는 빈 커서는
     /// 그대로 둔다), 모두 커서면 커서마다 `motion` 방향으로 늘린 범위를 지운다.
     fn delete_with(&mut self, motion: Motion) {
@@ -1786,7 +1791,12 @@ mod tests {
     /// 끝까지 되돌리면 원래대로, 끝까지 다시 하면 마지막 상태로 돌아온다.
     #[test]
     fn random_multi_cursor_undo_redo_round_trip() {
-        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for seed in 1..=8u64 {
+            random_multi_cursor_run(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        }
+    }
+
+    fn random_multi_cursor_run(mut seed: u64) {
         let mut rand = |n: usize| {
             seed ^= seed << 13;
             seed ^= seed >> 7;
@@ -1795,13 +1805,38 @@ mod tests {
         };
         let original = "가나다\nabc def\n\n🙂 끝\nxyz";
         let mut e = editor(original);
+        e.set_auto_indent(true);
         let mut seen = std::collections::HashSet::new();
         seen.insert(original.to_string());
-        for _ in 0..800 {
+        for _ in 0..3000 {
             let len = e.buffer().len();
             let lines = e.buffer().line_count();
-            match rand(11) {
-                0 => e.insert(["x", "한", "\n", "ab"][rand(4)]),
+            let op = rand(20);
+            let before_text = e.buffer().text();
+            let before_sels = e.selections().to_vec();
+            match op {
+                11 => {
+                    e.indent_lines();
+                }
+                12 => {
+                    e.outdent_lines();
+                }
+                13 => {
+                    e.toggle_comment(["//", "#"][rand(2)]);
+                }
+                14 if len < 400 => e.duplicate_lines(),
+                15 => {
+                    e.move_lines(rand(2) == 0);
+                }
+                16 => {
+                    e.convert_newlines(["\n", "\r\n"][rand(2)]);
+                }
+                17 => e.insert_newline(),
+                18 => e.go_to_line(rand(lines + 2), rand(5)),
+                19 => e.insert(["  ", "\t"][rand(2)]),
+                14 => e.select_all(),
+                0 if len < 2000 => e.insert(["x", "한", "\n", "ab"][rand(4)]),
+                0 => e.select_box((0, 0), (lines, 99 * CELL)),
                 1 => e.delete_backward(),
                 2 => e.delete_forward(),
                 3 => {
@@ -1828,6 +1863,14 @@ mod tests {
                     .all(|w| w[0].range().end <= w[1].range().start)
             );
             assert!(e.primary() < sels.len());
+            let buf = e.buffer();
+            assert!(
+                sels.iter().all(|s| s.range().end <= buf.len()
+                    && buf.is_char_boundary(s.anchor)
+                    && buf.is_char_boundary(s.head)),
+                "op {op}: {before_text:?} {before_sels:?} -> {:?} {sels:?}",
+                buf.text()
+            );
             seen.insert(e.buffer().text());
         }
         let last = e.buffer().text();

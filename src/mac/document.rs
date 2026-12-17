@@ -359,6 +359,18 @@ fn encoding_of(item: &NSMenuItem) -> Option<Encoding> {
 }
 
 /// 열린 문서들 (앞에서부터 연 순서).
+/// 이 창 문서의 제목·부제목을 다시 맞춘다 (줄바꿈 방식이 바뀌었을 때 등).
+pub fn refresh_title(window: &NSWindow) {
+    let doc = DOCUMENTS.with_borrow(|docs| {
+        docs.iter()
+            .find(|d| std::ptr::eq(d.window(), window))
+            .cloned()
+    });
+    if let Some(doc) = doc {
+        doc.update_title();
+    }
+}
+
 pub fn all() -> Vec<Retained<Document>> {
     DOCUMENTS.with_borrow(|docs| docs.clone())
 }
