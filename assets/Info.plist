@@ -28,8 +28,9 @@
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>@VERSION@</string>
+	<!-- 빌드 번호. App Store에 같은 버전을 다시 올릴 때는 BUILD_NUMBER로 올린다. -->
 	<key>CFBundleVersion</key>
-	<string>@VERSION@</string>
+	<string>@BUILD@</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.developer-tools</string>
 	<key>LSMinimumSystemVersion</key>
@@ -42,7 +43,7 @@
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSHumanReadableCopyright</key>
-	<string>MIT License</string>
+	<string>Copyright © 2026 psmng. GPL-3.0 License.</string>
 	<!-- 텍스트 파일은 "다음으로 열기"에 나오고, 확장자를 모르는 파일도 열 수 있게
 	     public.data까지 둔다. 모두 Alternate라 기본 앱을 빼앗지 않는다. -->
 	<key>CFBundleDocumentTypes</key>

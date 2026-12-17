@@ -31,6 +31,7 @@ use super::codec::CfCodec;
 use super::editor_view::EditorView;
 use super::line_numbers::LineNumberRuler;
 use super::mapper::SnapshotMapper;
+use super::print;
 use super::sandbox::{self, ReplacementAside};
 use super::status_bar::{self, StatusBar};
 use super::vi_mode;
@@ -171,9 +172,24 @@ define_class!(
             }
         }
 
+        /// 파일 > 인쇄… (⌘P)
+        #[unsafe(method(printDocument:))]
+        fn print_document(&self, _sender: Option<&AnyObject>) {
+            self.print();
+        }
+
+        /// 파일 > 저장된 상태로 되돌리기
+        #[unsafe(method(revertDocumentToSaved:))]
+        fn revert_document_to_saved(&self, _sender: Option<&AnyObject>) {
+            self.revert();
+        }
+
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
             match item.action() {
+                Some(s) if s == sel!(revertDocumentToSaved:) => {
+                    self.ivars().path.borrow().is_some() && self.is_dirty()
+                }
                 Some(s) if s == sel!(setSaveEncoding:) => {
                     let current = encoding_of(item) == Some(self.ivars().encoding.get());
                     item.setState(if current {
@@ -354,6 +370,74 @@ impl Document {
                 );
             }
         }
+    }
+
+    /// 글 전체를 인쇄한다. 아주 큰 글이면 오래 걸릴 수 있다고 먼저 묻는다.
+    fn print(&self) {
+        let text = self
+            .editor()
+            .with_editor(|e| (e.buffer().len() <= print::LARGE_BYTES).then(|| e.buffer().text()));
+        let text = match text {
+            Some(text) => text,
+            None => {
+                let message = barim::tr!("큰 문서를 인쇄할까요?", "Print this large document?");
+                let detail = barim::tr!(
+                    "쪽을 나누는 데 시간이 오래 걸리고 종이가 많이 들 수 있습니다.",
+                    "Laying out the pages can take a long time and use many sheets of paper."
+                );
+                let choice = alert(
+                    self.mtm(),
+                    message,
+                    detail,
+                    &[barim::tr!("인쇄", "Print"), barim::tr!("취소", "Cancel")],
+                );
+                if choice != NSAlertFirstButtonReturn {
+                    return;
+                }
+                self.editor().with_editor(|e| e.buffer().text())
+            }
+        };
+        print::run(self.mtm(), self.window(), &self.display_name(), &text);
+    }
+
+    /// 마지막으로 저장한 내용으로 되돌린다 (실행 취소 기록도 지운다).
+    fn revert(&self) {
+        let Some(path) = self.path() else {
+            return;
+        };
+        if !self.is_dirty() {
+            return;
+        }
+        let message = barim::trf!(
+            "“{}”을(를) 저장된 상태로 되돌릴까요?",
+            "Revert “{}” to the saved version?",
+            self.display_name()
+        );
+        let detail = barim::tr!(
+            "저장하지 않은 변경 사항이 사라지며, 실행 취소로 되살릴 수 없습니다.",
+            "Your unsaved changes will be lost and can’t be undone."
+        );
+        let choice = alert(
+            self.mtm(),
+            &message,
+            detail,
+            &[
+                barim::tr!("되돌리기", "Revert"),
+                barim::tr!("취소", "Cancel"),
+            ],
+        );
+        if choice != NSAlertFirstButtonReturn {
+            return;
+        }
+        let iv = self.ivars();
+        iv.checking.set(true);
+        if self.reload_from_disk(&path) {
+            iv.stamp.set(Stamp::of(&path).ok());
+            iv.missing.set(false);
+            self.drop_recovery();
+        }
+        iv.checking.set(false);
+        self.update_title();
     }
 
     /// 바깥에서 파일을 바꾸거나 지웠는지 본다. 고친 것이 없으면 조용히 다시 읽고,

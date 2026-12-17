@@ -11,6 +11,7 @@ mod line_numbers;
 mod mapper;
 mod menu;
 mod prefs;
+mod print;
 mod recent_menu;
 mod restore;
 mod sandbox;

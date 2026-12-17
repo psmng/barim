@@ -15,7 +15,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
     NSApplicationTerminateReply, NSControlStateValueOff, NSControlStateValueOn, NSFont,
-    NSFontManager, NSMenuItem, NSModalResponseOK, NSOpenPanel,
+    NSFontManager, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSNotification, NSObject, NSObjectProtocol, NSString, NSTimer, NSURL,
@@ -336,6 +336,28 @@ define_class!(
             }
         }
 
+        /// 도움말 > barim 도움말 (⌘?): 시스템 언어에 맞는 사용 설명서.
+        #[unsafe(method(openHelp:))]
+        fn open_help(&self, _sender: Option<&AnyObject>) {
+            open_web(if barim::l10n::english() {
+                "https://github.com/psmng/barim/blob/master/docs/help.md"
+            } else {
+                "https://github.com/psmng/barim/blob/master/README.md#readme"
+            });
+        }
+
+        /// 도움말 > 문제 신고·문의
+        #[unsafe(method(openIssues:))]
+        fn open_issues(&self, _sender: Option<&AnyObject>) {
+            open_web("https://github.com/psmng/barim/issues");
+        }
+
+        /// 도움말 > 개인정보 처리방침
+        #[unsafe(method(openPrivacy:))]
+        fn open_privacy(&self, _sender: Option<&AnyObject>) {
+            open_web("https://github.com/psmng/barim/blob/master/PRIVACY.md");
+        }
+
         /// 파일 > 끝낼 때 열린 파일 기억
         #[unsafe(method(toggleRestoreSession:))]
         fn toggle_restore_session(&self, _sender: Option<&AnyObject>) {
@@ -442,6 +464,13 @@ define_class!(
     }
 );
 
+/// 기본 브라우저로 웹 페이지를 연다.
+fn open_web(address: &str) {
+    if let Some(url) = NSURL::URLWithString(&NSString::from_str(address)) {
+        NSWorkspace::sharedWorkspace().openURL(&url);
+    }
+}
+
 /// 글자 크게·작게가 지나가는 크기.
 const SIZES: [f64; 17] = [
     8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 16.0, 18.0, 20.0, 24.0, 28.0, 32.0, 36.0, 48.0, 64.0,
@@ -463,7 +492,7 @@ fn apply_metrics() {
 }
 
 /// 지금 편집 글꼴을 NSFont로.
-fn current_ns_font() -> Option<Retained<NSFont>> {
+pub(super) fn current_ns_font() -> Option<Retained<NSFont>> {
     let font = fonts::current().font.clone();
     // SAFETY: 유효한 글꼴의 이름과 크기를 읽는다.
     let (name, size) = unsafe { (font.post_script_name().to_string(), font.size()) };
