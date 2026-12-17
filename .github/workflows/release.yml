@@ -15,6 +15,12 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # 이미 있는 태그로 다시 만들 때 (Actions 탭 > Release > Run workflow).
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '다시 만들 태그 (예: v0.1.0)'
+        required: true
 
 permissions:
   contents: write      # 릴리스 만들기
@@ -28,16 +34,20 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
 
       - name: 태그와 Cargo.toml 버전 확인
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          if [ "v$VERSION" != "$GITHUB_REF_NAME" ]; then
-            echo "태그 $GITHUB_REF_NAME 와 Cargo.toml 버전 $VERSION 이 다릅니다." >&2
+          if [ "v$VERSION" != "$TAG" ]; then
+            echo "태그 $TAG 와 Cargo.toml 버전 $VERSION 이 다릅니다." >&2
             exit 1
           fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
 
       - name: Rust
         run: |
@@ -108,9 +118,18 @@ jobs:
             echo "CHANGELOG.md에 [$VERSION] 부분이 없습니다." >&2
             exit 1
           fi
-          gh release create "$GITHUB_REF_NAME" "target/release/bundle/barim-$VERSION.zip" \
-            "target/release/bundle/barim-$VERSION.zip.sha256" \
-            --title "barim $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          FILES="target/release/bundle/barim-$VERSION.zip target/release/bundle/barim-$VERSION.zip.sha256"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # GitHub에서 먼저 만든 릴리스: 파일만 올리고, 설명은 비어 있을 때만 채운다.
+            gh release upload "$TAG" $FILES --clobber --repo "$GITHUB_REPOSITORY"
+            BODY=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
+            if [ -z "$BODY" ]; then
+              gh release edit "$TAG" --notes-file "$RUNNER_TEMP/notes.md" --repo "$GITHUB_REPOSITORY"
+            fi
+          else
+            gh release create "$TAG" $FILES --repo "$GITHUB_REPOSITORY" \
+              --title "barim $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
 
       - name: 정리
         if: always()
