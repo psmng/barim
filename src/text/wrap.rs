@@ -239,7 +239,10 @@ mod tests {
         e.set_cursor(0, false);
         e.insert("x");
         let text = e.buffer().line(0);
-        assert_eq!(&*e.wrap_points_of(0, &text), &wrap_points(&text, 12 * C)[..]);
+        assert_eq!(
+            &*e.wrap_points_of(0, &text),
+            &wrap_points(&text, 12 * C)[..]
+        );
         e.set_wrap_width(Some(12 * C));
         assert!(!std::rc::Rc::ptr_eq(&first, &e.wrap_points_of(0, &text)));
     }

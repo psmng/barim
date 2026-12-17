@@ -196,6 +196,11 @@ impl Editor {
         self.history.mark_saved();
     }
 
+    /// 저장한 적 없는 것으로 표시한다 (되살린 글).
+    pub fn mark_unsaved(&mut self) {
+        self.history.mark_unsaved();
+    }
+
     pub fn can_undo(&self) -> bool {
         self.history.can_undo()
     }

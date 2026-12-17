@@ -23,11 +23,10 @@ use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSColor, NSCompositingOperation,
-    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags,
-    NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSGraphicsContext, NSMenuItem,
-    NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString, NSRectFill,
-    NSRectFillUsingOperation, NSRulerView, NSTextField, NSTextInputClient, NSView,
-    NSViewFrameDidChangeNotification,
+    NSControlStateValueOff, NSControlStateValueOn, NSDragOperation, NSDraggingDestination,
+    NSDraggingInfo, NSEvent, NSEventModifierFlags, NSGraphicsContext, NSMenuItem, NSPasteboard,
+    NSPasteboardTypeFileURL, NSPasteboardTypeString, NSRectFill, NSRectFillUsingOperation,
+    NSRulerView, NSTextField, NSTextInputClient, NSView, NSViewFrameDidChangeNotification,
 };
 use objc2_core_foundation::{
     CFAttributedString, CFDictionary, CFMutableAttributedString, CFRange, CFRetained, CFString,
@@ -1086,6 +1085,24 @@ impl EditorView {
     /// 저장했음을 기록한다. 창의 수정됨 표시는 부르는 쪽이 갱신한다.
     pub fn mark_saved(&self) {
         self.ivars().editor.borrow_mut().mark_saved();
+    }
+
+    /// 저장한 적 없는 것으로 표시한다 (되살린 글).
+    pub fn mark_unsaved(&self) {
+        self.ivars().editor.borrow_mut().mark_unsaved();
+    }
+
+    /// 커서 위치와 맨 위에 보이는 글자 위치 (창 복원용).
+    pub fn view_state(&self) -> (usize, usize) {
+        let head = self.ivars().editor.borrow().head();
+        (head, self.top_anchor().unwrap_or(0))
+    }
+
+    /// [`Self::view_state`]로 기억한 곳으로 커서와 화면을 옮긴다.
+    pub fn set_view_state(&self, caret: usize, top: usize) {
+        self.apply_edit(false, true, |e| e.set_cursor(caret, false));
+        self.restore_top((top > 0).then_some(top));
+        self.refresh(false);
     }
 
     // ── 찾기 / 바꾸기 (찾기 창이 부른다) ─────────────────────

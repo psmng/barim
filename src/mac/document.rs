@@ -5,7 +5,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
+use barim::session;
+use barim::text::Buffer;
 use barim::text::encoding::Encoding;
 use barim::text::file::{self, Stamp};
 use barim::text::highlight::Syntax;
@@ -28,7 +33,7 @@ use super::line_numbers::LineNumberRuler;
 use super::mapper::SnapshotMapper;
 use super::status_bar::{self, StatusBar};
 use super::vi_mode;
-use super::{prefs, recent_menu};
+use super::{prefs, recent_menu, restore};
 
 /// 새 창의 기본 크기 (포인트 단위).
 const INITIAL_WIDTH: f64 = 900.0;
@@ -58,6 +63,31 @@ pub struct Ivars {
     kept_mine: Cell<bool>,
     /// 바깥 변경을 묻는 중 (경고창 때문에 창이 다시 앞으로 와도 또 묻지 않게).
     checking: Cell<bool>,
+    /// 이 앱 안에서의 문서 번호 (복구 파일 이름).
+    id: u64,
+    /// 복구 파일에 마지막으로 쓴 문서 판 (`Buffer::rev`). 파일이 없으면 None.
+    snap: Cell<Option<u64>>,
+    /// 복구 파일을 마지막으로 쓰기 시작한 때.
+    snap_at: Cell<Option<Instant>>,
+    /// 복구 파일을 쓰는 뒤쪽 스레드와 나누는 상태.
+    writer: Arc<Writer>,
+}
+
+/// 복구 파일 쓰기 상태 (메인 스레드와 쓰는 스레드가 같이 본다).
+#[derive(Default)]
+struct Writer {
+    /// 쓰는 중.
+    busy: AtomicBool,
+    /// 다 쓴 뒤 지워야 한다 (쓰는 사이에 저장했거나 닫았다).
+    discard: AtomicBool,
+}
+
+/// 복구 파일을 다시 쓰는 최소 간격. 큰 문서는 크기에 비례해 더 길게 (초당 8 MB).
+const SNAPSHOT_MIN_SECS: f64 = 3.0;
+const SNAPSHOT_BYTES_PER_SEC: f64 = 8e6;
+
+thread_local! {
+    static NEXT_ID: Cell<u64> = const { Cell::new(1) };
 }
 
 define_class!(
@@ -152,6 +182,10 @@ impl Document {
             missing: Cell::new(false),
             kept_mine: Cell::new(false),
             checking: Cell::new(false),
+            id: NEXT_ID.with(|n| n.replace(n.get() + 1)),
+            snap: Cell::new(None),
+            snap_at: Cell::new(None),
+            writer: Arc::default(),
         };
         let this: Retained<Self> = {
             let this = Self::alloc(mtm).set_ivars(ivars);
@@ -295,7 +329,8 @@ impl Document {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 if !iv.missing.replace(true) {
                     self.update_title();
-                    let message = format!("“{}”이(가) 디스크에서 사라졌습니다.", self.display_name());
+                    let message =
+                        format!("“{}”이(가) 디스크에서 사라졌습니다.", self.display_name());
                     let detail = "내용은 편집기에 남아 있습니다. 저장하면 파일을 다시 만듭니다.";
                     alert(self.mtm(), &message, detail, &["확인"]);
                 }
@@ -309,8 +344,10 @@ impl Document {
                 iv.missing.set(false);
                 let reload = !(self.has_edits() || iv.kept_mine.get()) || {
                     self.window().makeKeyAndOrderFront(None);
-                    let message =
-                        format!("“{}”이(가) 다른 프로그램에서 바뀌었습니다.", self.display_name());
+                    let message = format!(
+                        "“{}”이(가) 다른 프로그램에서 바뀌었습니다.",
+                        self.display_name()
+                    );
                     let detail = "다시 읽으면 이 창에서 저장하지 않은 변경 사항이 사라집니다.";
                     let choice = alert(self.mtm(), &message, detail, &["다시 읽기", "내 것 유지"]);
                     choice == NSAlertFirstButtonReturn
@@ -332,8 +369,13 @@ impl Document {
     /// 디스크 내용으로 바꾼다 (같은 인코딩으로, 안 되면 알아내서). 읽었으면 true.
     fn reload_from_disk(&self, path: &Path) -> bool {
         let iv = self.ivars();
-        let loaded = file::load(path, Some(iv.saved_encoding.get()), &CfCodec, &SnapshotMapper)
-            .or_else(|_| file::load(path, None, &CfCodec, &SnapshotMapper));
+        let loaded = file::load(
+            path,
+            Some(iv.saved_encoding.get()),
+            &CfCodec,
+            &SnapshotMapper,
+        )
+        .or_else(|_| file::load(path, None, &CfCodec, &SnapshotMapper));
         match loaded {
             Ok(loaded) => {
                 self.editor().reload_buffer(loaded.buffer);
@@ -404,9 +446,17 @@ impl Document {
         if !self.is_dirty() {
             return reloaded(self);
         }
-        let message = format!("“{}”이(가) 다른 프로그램에서 바뀌었습니다.", self.display_name());
+        let message = format!(
+            "“{}”이(가) 다른 프로그램에서 바뀌었습니다.",
+            self.display_name()
+        );
         let detail = "덮어쓰면 바깥에서 바꾼 내용이, 다시 읽으면 이 창에서 고친 내용이 사라집니다.";
-        let choice = alert(self.mtm(), &message, detail, &["덮어쓰기", "취소", "다시 읽기"]);
+        let choice = alert(
+            self.mtm(),
+            &message,
+            detail,
+            &["덮어쓰기", "취소", "다시 읽기"],
+        );
         if choice == NSAlertFirstButtonReturn {
             BeforeWrite::Write
         } else if choice == NSAlertSecondButtonReturn {
@@ -426,8 +476,7 @@ impl Document {
         let editor = self.editor();
         let mut encoding = iv.encoding.get();
         loop {
-            let written =
-                editor.with_editor(|e| file::save(&path, e.buffer(), encoding, &CfCodec));
+            let written = editor.with_editor(|e| file::save(&path, e.buffer(), encoding, &CfCodec));
             match written {
                 Ok(()) => break,
                 Err(err) if file::is_unrepresentable(&err) => {
@@ -449,6 +498,7 @@ impl Document {
             }
         }
         editor.mark_saved();
+        self.drop_recovery();
         let path = std::fs::canonicalize(&path).unwrap_or(path);
         iv.stamp.set(Stamp::of(&path).ok());
         iv.missing.set(false);
@@ -515,9 +565,116 @@ impl Document {
         }
     }
 
+    // ── 저장하지 않은 내용 복구 ─────────────────────────
+
+    /// 고친 것이 있으면 복구 파일을 새로 쓰고 (바뀐 때만, 뒤쪽 스레드에서),
+    /// 없으면 지운다. 앱이 몇 초마다 부른다.
+    pub fn autosave(&self) {
+        let iv = self.ivars();
+        if !self.is_dirty() {
+            if iv.snap.get().is_some() {
+                self.drop_recovery();
+            }
+            return;
+        }
+        if iv.writer.busy.load(Ordering::SeqCst) {
+            return;
+        }
+        let (rev, len) = self
+            .editor()
+            .with_editor(|e| (e.buffer().rev(), e.buffer().len()));
+        if iv.snap.get() == Some(rev) {
+            return;
+        }
+        let wait = (len as f64 / SNAPSHOT_BYTES_PER_SEC).max(SNAPSHOT_MIN_SECS);
+        if iv
+            .snap_at
+            .get()
+            .is_some_and(|at| at.elapsed().as_secs_f64() < wait)
+        {
+            return;
+        }
+        let Some(file) = restore::recovery_file(iv.id) else {
+            return;
+        };
+        let bytes = self.editor().with_editor(|e| {
+            let mut bytes = Vec::with_capacity(len);
+            for chunk in e.buffer().chunks() {
+                bytes.extend_from_slice(chunk);
+            }
+            bytes
+        });
+        let path = self.path();
+        let encoding = Encoding::ALL
+            .iter()
+            .position(|&e| e == iv.encoding.get())
+            .unwrap_or(0);
+        let writer = iv.writer.clone();
+        writer.busy.store(true, Ordering::SeqCst);
+        writer.discard.store(false, Ordering::SeqCst);
+        iv.snap.set(Some(rev));
+        iv.snap_at.set(Some(Instant::now()));
+        std::thread::spawn(move || {
+            let _ = session::write_recovery(&file, path.as_deref(), encoding, [bytes.as_slice()]);
+            // 쓰는 사이에 저장했거나 닫았으면 방금 쓴 것도 지운다.
+            if writer.discard.load(Ordering::SeqCst) {
+                let _ = std::fs::remove_file(&file);
+            }
+            writer.busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// 복구 파일을 지운다 (저장했거나, 버렸거나, 닫을 때).
+    pub fn drop_recovery(&self) {
+        let iv = self.ivars();
+        iv.snap.set(None);
+        iv.snap_at.set(None);
+        iv.writer.discard.store(true, Ordering::SeqCst);
+        if let Some(file) = restore::recovery_file(iv.id) {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
+    /// 복구 파일을 쓰는 중이면 끝날 때까지 (최대 `limit`) 기다린다. 끝낼 때 쓴다.
+    pub fn wait_writer(&self, limit: std::time::Duration) {
+        let start = Instant::now();
+        while self.ivars().writer.busy.load(Ordering::SeqCst) && start.elapsed() < limit {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// 복구 파일에서 되살린 글을 넣는다. 원래 파일이 있으면 그 경로로 저장하도록 둔다.
+    /// 되살린 복구 파일은 이 문서의 것으로 옮겨 다음에 쓸 때까지 남긴다.
+    pub fn set_recovered(&self, recovered: session::Recovery, from: &Path) {
+        let iv = self.ivars();
+        let encoding = Encoding::ALL
+            .get(recovered.encoding)
+            .copied()
+            .unwrap_or(Encoding::Utf8);
+        let buffer = Buffer::from_bytes(recovered.text);
+        let rev = buffer.rev();
+        self.editor().set_buffer(buffer);
+        self.editor().mark_unsaved();
+        if let Some(path) = &recovered.path {
+            self.editor().set_syntax(Syntax::for_path(path));
+            iv.stamp.set(Stamp::of(path).ok());
+        }
+        iv.path.replace(recovered.path);
+        iv.encoding.set(encoding);
+        iv.saved_encoding.set(encoding);
+        if let Some(file) = restore::recovery_file(iv.id)
+            && std::fs::rename(from, &file).is_ok()
+        {
+            iv.snap.set(Some(rev));
+            iv.snap_at.set(Some(Instant::now()));
+        }
+        self.update_title();
+    }
+
     /// 창이 닫힐 때 목록에서 뺀다. 지금 이 문서의 메서드 안이므로 바로 해제하지
     /// 않고, 이번 이벤트가 끝날 때 풀리도록 autorelease에 맡긴다.
     fn forget(&self) {
+        self.drop_recovery();
         let removed = DOCUMENTS.with_borrow_mut(|docs| {
             let i = docs.iter().position(|d| std::ptr::eq(&**d, self))?;
             Some(docs.remove(i))

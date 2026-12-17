@@ -12,6 +12,7 @@ mod mapper;
 mod menu;
 mod prefs;
 mod recent_menu;
+mod restore;
 mod status_bar;
 mod vi_mode;
 mod widths;
