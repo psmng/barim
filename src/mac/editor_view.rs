@@ -19,12 +19,13 @@ use barim::text::vi::{self, Effect, Key, Mode as ViMode, ScrollTo, Vi};
 use barim::text::wrap::{Wrap, row_ranges};
 use barim::text::{Buffer, Editor, Motion, Selection, detect_indent};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool, Sel};
+use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSColor, NSCompositingOperation,
     NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags,
-    NSGraphicsContext, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSRectFill,
+    NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSGraphicsContext, NSMenuItem,
+    NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeString, NSRectFill,
     NSRectFillUsingOperation, NSRulerView, NSTextField, NSTextInputClient, NSView,
     NSViewFrameDidChangeNotification,
 };
@@ -40,7 +41,7 @@ use objc2_core_text::{
 
 use super::fonts::{self, Metrics};
 use super::status_bar::StatusBar;
-use super::{document, prefs, vi_mode};
+use super::{document, drop, prefs, vi_mode};
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSNotFound, NSNotification,
     NSNotificationCenter, NSObjectNSThreadPerformAdditions, NSObjectProtocol, NSPoint, NSRange,
@@ -130,6 +131,35 @@ define_class!(
 
     unsafe impl NSObjectProtocol for EditorView {}
 
+    /// 파일을 끌어다 놓으면 연다.
+    unsafe impl NSDraggingDestination for EditorView {
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            drop::operation(sender)
+        }
+
+        #[unsafe(method(draggingUpdated:))]
+        fn dragging_updated(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            drop::operation(sender)
+        }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            let accepted = drop::accept(sender);
+            if accepted {
+                // SAFETY: 이 뷰에 정의된 셀렉터. 끌기가 끝난 뒤 다음 이벤트에서 연다.
+                unsafe {
+                    self.performSelectorOnMainThread_withObject_waitUntilDone(
+                        sel!(openDropped:),
+                        None,
+                        false,
+                    )
+                };
+            }
+            accepted
+        }
+    }
+
     impl EditorView {
         /// 위에서 아래로 줄을 쌓으므로 y축을 뒤집는다.
         #[unsafe(method(isFlipped))]
@@ -159,12 +189,18 @@ define_class!(
             self.update_frame_size();
         }
 
-        /// 스크롤 뷰 폭이 바뀜: 자동 줄바꿈이면 다시 나눈다. 큰 파일은 창 크기를
-        /// 다 바꾼 뒤에 한 번만.
+        #[unsafe(method(openDropped:))]
+        fn open_dropped(&self, _arg: Option<&AnyObject>) {
+            drop::open_pending(self.mtm());
+        }
+
+        /// 스크롤 뷰 크기가 바뀜: 뷰가 보이는 곳을 채우게 하고, 자동 줄바꿈이면 다시
+        /// 나눈다. 큰 파일은 창 크기를 다 바꾼 뒤에 한 번만.
         #[unsafe(method(clipFrameChanged:))]
         fn clip_frame_changed(&self, _note: &NSNotification) {
             let iv = self.ivars();
             if !iv.soft_wrap.get() {
+                self.update_frame_size();
                 return;
             }
             let big = iv.editor.borrow().buffer().len() > LIVE_REWRAP_BYTES;
@@ -646,7 +682,30 @@ impl EditorView {
         let this = Self::alloc(mtm).set_ivars(ivars);
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(100.0, 100.0));
         // SAFETY: NSView의 지정 초기화 메서드.
-        unsafe { msg_send![super(this), initWithFrame: frame] }
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        // SAFETY: AppKit이 정의한 상수를 읽기만 한다.
+        let file_url = unsafe { NSPasteboardTypeFileURL };
+        this.registerForDraggedTypes(&NSArray::from_slice(&[file_url]));
+        this
+    }
+
+    /// 디스크에서 다시 읽은 내용으로 바꾼다. 커서와 보던 자리는 될 수 있는 대로 지킨다
+    /// (실행 취소 기록은 새로 시작).
+    pub fn reload_buffer(&self, buffer: Buffer) {
+        let head = self.ivars().editor.borrow().head();
+        let top = self.top_anchor();
+        let visible = self.visibleRect();
+        let caret = self.caret_rect();
+        let caret_shown = caret.origin.y >= visible.origin.y
+            && caret.origin.y + caret.size.height <= visible.origin.y + visible.size.height;
+        self.set_buffer(buffer);
+        self.apply_edit(false, true, |e| e.set_cursor(head, false));
+        self.restore_top(top);
+        // 보던 커서 줄이 맨 아래에서 반쯤 잘리지 않게 (맨 위를 줄 경계에 맞추므로).
+        if caret_shown {
+            self.scrollRectToVisible(self.caret_rect());
+        }
+        self.refresh(false);
     }
 
     /// 보여 줄 문서를 바꾸고 뷰 크기를 문서에 맞춘다.
@@ -792,14 +851,12 @@ impl EditorView {
                     Some(NSViewFrameDidChangeNotification),
                     Some(&clip),
                 );
-                if on {
-                    center.addObserver_selector_name_object(
-                        self,
-                        sel!(clipFrameChanged:),
-                        Some(NSViewFrameDidChangeNotification),
-                        Some(&clip),
-                    );
-                }
+                center.addObserver_selector_name_object(
+                    self,
+                    sel!(clipFrameChanged:),
+                    Some(NSViewFrameDidChangeNotification),
+                    Some(&clip),
+                );
             }
         }
         self.rewrap();
@@ -858,7 +915,10 @@ impl EditorView {
             "줄 번호 (1–{count}). “줄:칸”으로 칸도 정할 수 있습니다."
         )));
         alert.addButtonWithTitle(ns_string!("이동"));
-        alert.addButtonWithTitle(ns_string!("취소"));
+        // 영어 "Cancel"이 아니면 AppKit이 Esc를 붙여 주지 않는다.
+        alert
+            .addButtonWithTitle(ns_string!("취소"))
+            .setKeyEquivalent(ns_string!("\u{1b}"));
         let field =
             NSTextField::textFieldWithString(&NSString::from_str(&current.to_string()), mtm);
         field.setFrame(NSRect::new(
@@ -1121,7 +1181,12 @@ impl EditorView {
             self.update_frame_size();
             self.update_ruler_thickness();
             if let Some(window) = self.window() {
-                window.setDocumentEdited(self.ivars().editor.borrow().is_modified());
+                // 문서 쪽 사정(지워진 파일 등)도 본다.
+                let dirty = document::for_editor(self).map_or_else(
+                    || self.ivars().editor.borrow().is_modified(),
+                    |doc| doc.is_dirty(),
+                );
+                window.setDocumentEdited(dirty);
             }
         }
         self.refresh(true);
@@ -1258,12 +1323,18 @@ impl EditorView {
     fn update_frame_size(&self) {
         let iv = self.ivars();
         let rows = self.row_total();
+        let clip_width = self.clip_width();
         let width = if iv.soft_wrap.get() {
-            self.clip_width()
+            clip_width
         } else {
-            iv.content_width.get()
+            iv.content_width.get().max(clip_width)
         };
-        let size = NSSize::new(width, rows as f64 * iv.m().line_height + 2.0 * PAD_Y);
+        // 글이 짧아도 보이는 곳을 다 채운다 (빈 곳 클릭, 파일 끌어다 놓기).
+        let clip_height = self
+            .enclosingScrollView()
+            .map_or(0.0, |s| s.contentView().frame().size.height);
+        let height = (rows as f64 * iv.m().line_height + 2.0 * PAD_Y).max(clip_height);
+        let size = NSSize::new(width, height);
         if size != self.frame().size {
             self.setFrameSize(size);
         }

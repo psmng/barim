@@ -5,10 +5,15 @@
 //! 글꼴과 줄 높이를 아는 텍스트 뷰에 맡긴다.
 
 use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSRulerOrientation, NSRulerView, NSScrollView};
-use objc2_foundation::{NSObjectProtocol, NSRect};
+use objc2_app_kit::{
+    NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSPasteboardTypeFileURL,
+    NSRulerOrientation, NSRulerView, NSScrollView,
+};
+use objc2_foundation::{NSArray, NSObjectNSThreadPerformAdditions, NSObjectProtocol, NSRect};
 
+use super::drop;
 use super::editor_view::EditorView;
 
 pub struct Ivars {
@@ -23,6 +28,35 @@ define_class!(
     pub struct LineNumberRuler;
 
     unsafe impl NSObjectProtocol for LineNumberRuler {}
+
+    /// 줄 번호 위에 놓은 파일도 연다.
+    unsafe impl NSDraggingDestination for LineNumberRuler {
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            drop::operation(sender)
+        }
+
+        #[unsafe(method(draggingUpdated:))]
+        fn dragging_updated(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            drop::operation(sender)
+        }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            let accepted = drop::accept(sender);
+            if accepted {
+                // SAFETY: 편집 뷰에 정의된 셀렉터. 끌기가 끝난 뒤 다음 이벤트에서 연다.
+                unsafe {
+                    self.ivars().editor.performSelectorOnMainThread_withObject_waitUntilDone(
+                        sel!(openDropped:),
+                        None,
+                        false,
+                    )
+                };
+            }
+            accepted
+        }
+    }
 
     impl LineNumberRuler {
         #[unsafe(method(drawHashMarksAndLabelsInRect:))]
@@ -49,6 +83,9 @@ impl LineNumberRuler {
             let _: () = unsafe { msg_send![&*ruler, setClipsToBounds: true] };
         }
         ruler.setClientView(Some(editor));
+        // SAFETY: AppKit이 정의한 상수를 읽기만 한다.
+        let file_url = unsafe { NSPasteboardTypeFileURL };
+        ruler.registerForDraggedTypes(&NSArray::from_slice(&[file_url]));
         scroll.setVerticalRulerView(Some(&ruler));
         scroll.setHasVerticalRuler(true);
         scroll.setRulersVisible(true);

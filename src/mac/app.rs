@@ -51,7 +51,7 @@ define_class!(
                 .map(PathBuf::from)
                 .collect();
             for path in &paths {
-                self.open_path(path);
+                open_path(self.mtm(), path);
             }
             if document::all().is_empty() {
                 Document::new(mtm).show(None);
@@ -74,8 +74,17 @@ define_class!(
         fn open_urls(&self, _app: &NSApplication, urls: &NSArray<NSURL>) {
             for i in 0..urls.count() {
                 if let Some(path) = urls.objectAtIndex(i).path() {
-                    self.open_path(Path::new(&path.to_string()));
+                    open_path(self.mtm(), Path::new(&path.to_string()));
                 }
+            }
+        }
+
+        /// 다른 앱에서 돌아오면 앞의 문서가 바깥에서 바뀌었는지 본다
+        /// (창이 다시 key가 될 때도 보지만, 그 알림이 안 오는 경우를 위해).
+        #[unsafe(method(applicationDidBecomeActive:))]
+        fn did_become_active(&self, _notification: &NSNotification) {
+            if let Some(doc) = document::current(self.mtm()) {
+                doc.check_disk();
             }
         }
 
@@ -99,13 +108,13 @@ define_class!(
         /// 파일 > 새로 만들기 (⌘N): 새 탭에 빈 문서.
         #[unsafe(method(newDocument:))]
         fn new_document(&self, _sender: Option<&AnyObject>) {
-            self.new_tab();
+            new_tab(self.mtm());
         }
 
         /// 탭 막대의 + 단추. 이 메서드가 있어야 AppKit이 + 단추를 보여 준다.
         #[unsafe(method(newWindowForTab:))]
         fn new_window_for_tab(&self, _sender: Option<&AnyObject>) {
-            self.new_tab();
+            new_tab(self.mtm());
         }
 
         /// 파일 > 열기 (⌘O). 여러 개를 고르면 모두 탭으로 연다.
@@ -121,7 +130,7 @@ define_class!(
             let urls = panel.URLs();
             for i in 0..urls.count() {
                 if let Some(path) = urls.objectAtIndex(i).path() {
-                    self.open_path(Path::new(&path.to_string()));
+                    open_path(self.mtm(), Path::new(&path.to_string()));
                 }
             }
         }
@@ -130,7 +139,7 @@ define_class!(
         #[unsafe(method(openRecent:))]
         fn open_recent(&self, sender: Option<&NSMenuItem>) {
             if let Some(path) = sender.and_then(|item| recent_menu::path_at(item.tag())) {
-                self.open_path(&path);
+                open_path(self.mtm(), &path);
             }
         }
 
@@ -376,57 +385,56 @@ impl AppDelegate {
         self.ivars().find.get_or_init(|| FindPanel::new(self.mtm()))
     }
 
-    /// 빈 문서를 지금 창의 새 탭으로 연다.
-    fn new_tab(&self) -> Retained<Document> {
-        let mtm = self.mtm();
-        let host = document::current(mtm);
-        let doc = Document::new(mtm);
-        doc.show(host.as_ref().map(|h| h.window()));
-        doc
-    }
+}
 
-    /// 파일을 연다. 이미 열려 있으면 그 탭으로 가고, 앞의 문서가 빈 새 문서면
-    /// 그 자리에 연다. 아니면 새 탭.
-    fn open_path(&self, path: &Path) {
-        let mtm = self.mtm();
-        let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if let Some(doc) = document::with_path(&absolute) {
-            doc.show(None);
-            recent_menu::note(&absolute);
-            return;
-        }
+/// 빈 문서를 지금 창의 새 탭으로 연다.
+fn new_tab(mtm: MainThreadMarker) -> Retained<Document> {
+    let host = document::current(mtm);
+    let doc = Document::new(mtm);
+    doc.show(host.as_ref().map(|h| h.window()));
+    doc
+}
 
-        let started = Instant::now();
-        let loaded = match file::load(&absolute, None, &CfCodec, &SnapshotMapper) {
-            Ok(loaded) => loaded,
-            Err(err) => {
-                recent_menu::remove(&absolute);
-                let message = format!("“{}”을(를) 열 수 없습니다.", path.display());
-                alert(mtm, &message, &err.to_string(), &["확인"]);
-                return;
-            }
-        };
-        let read = started.elapsed();
-        let lines = loaded.buffer.line_count();
-        let mapped = loaded.buffer.is_mapped();
-
-        let doc = match document::current(mtm) {
-            Some(doc) if doc.is_blank() => doc,
-            _ => self.new_tab(),
-        };
-        doc.set_loaded(loaded, absolute.clone());
+/// 파일을 연다. 이미 열려 있으면 그 탭으로 가고, 앞의 문서가 빈 새 문서면
+/// 그 자리에 연다. 아니면 새 탭.
+pub fn open_path(mtm: MainThreadMarker, path: &Path) {
+    let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(doc) = document::with_path(&absolute) {
         doc.show(None);
         recent_menu::note(&absolute);
+        return;
+    }
 
-        // 측정용: BARIM_TIMING이 있으면 여는 데 걸린 시간을 표준 오류로 찍는다.
-        if std::env::var_os("BARIM_TIMING").is_some() {
-            eprintln!(
-                "barim: {} 열기 — 읽기+색인 {:?}, 뷰 준비까지 {:?}, {lines}줄, 연결 {mapped}",
-                path.display(),
-                read,
-                started.elapsed()
-            );
+    let started = Instant::now();
+    let loaded = match file::load(&absolute, None, &CfCodec, &SnapshotMapper) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            recent_menu::remove(&absolute);
+            let message = format!("“{}”을(를) 열 수 없습니다.", path.display());
+            alert(mtm, &message, &err.to_string(), &["확인"]);
+            return;
         }
+    };
+    let read = started.elapsed();
+    let lines = loaded.buffer.line_count();
+    let mapped = loaded.buffer.is_mapped();
+
+    let doc = match document::current(mtm) {
+        Some(doc) if doc.is_blank() => doc,
+        _ => new_tab(mtm),
+    };
+    doc.set_loaded(loaded, absolute.clone());
+    doc.show(None);
+    recent_menu::note(&absolute);
+
+    // 측정용: BARIM_TIMING이 있으면 여는 데 걸린 시간을 표준 오류로 찍는다.
+    if std::env::var_os("BARIM_TIMING").is_some() {
+        eprintln!(
+            "barim: {} 열기 — 읽기+색인 {:?}, 뷰 준비까지 {:?}, {lines}줄, 연결 {mapped}",
+            path.display(),
+            read,
+            started.elapsed()
+        );
     }
 }
 

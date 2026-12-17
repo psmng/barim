@@ -7,6 +7,34 @@ use std::path::{Path, PathBuf};
 use super::Buffer;
 use super::encoding::{self, Codec, Encoding};
 
+/// 디스크의 파일 상태. 바깥에서 파일을 바꿨는지 알아볼 때 비교한다
+/// (내용을 다시 읽지 않고 크기·수정 시각·파일 번호만 본다).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    inode: (u64, u64),
+}
+
+impl Stamp {
+    /// `path`의 지금 상태. 파일이 없으면 NotFound 오류.
+    pub fn of(path: &Path) -> io::Result<Stamp> {
+        let meta = fs::metadata(path)?;
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        Ok(Stamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            inode,
+        })
+    }
+}
+
 /// 큰 파일을 복사 없이 여는 방법. 플랫폼이 준다 (맥: APFS 복제본을 메모리에 연결).
 pub trait Mapper {
     /// `path`의 지금 내용을 연결해 돌려준다. 할 수 없으면 None (그때는 보통처럼 읽는다).
@@ -201,6 +229,34 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn stamp_changes_when_file_is_written_or_replaced() {
+        let dir = temp_dir("stamp");
+        let path = dir.join("a.txt");
+        fs::write(&path, "one").unwrap();
+        let first = Stamp::of(&path).unwrap();
+        assert_eq!(first, Stamp::of(&path).unwrap());
+        fs::write(&path, "two!").unwrap();
+        let second = Stamp::of(&path).unwrap();
+        assert_ne!(first, second);
+        // 같은 크기로 다른 파일을 옮겨 놓아도 (다른 편집기의 안전한 저장) 알아챈다.
+        let other = dir.join("b.txt");
+        fs::write(&other, "TWO!").unwrap();
+        fs::rename(&other, &path).unwrap();
+        assert_ne!(second, Stamp::of(&path).unwrap());
+        // 우리 저장 뒤의 상태도 다시 읽으면 같다.
+        let buf = Buffer::from_bytes(b"three".to_vec());
+        save(&path, &buf, Encoding::Utf8, &FakeCodec).unwrap();
+        let saved = Stamp::of(&path).unwrap();
+        assert_eq!(saved, Stamp::of(&path).unwrap());
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            Stamp::of(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

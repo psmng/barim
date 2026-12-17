@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
 use barim::text::encoding::Encoding;
-use barim::text::file;
+use barim::text::file::{self, Stamp};
 use barim::text::highlight::Syntax;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -49,6 +49,15 @@ pub struct Ivars {
     encoding: Cell<Encoding>,
     /// 파일에 실제로 쓰여 있는 인코딩. `encoding`과 다르면 저장할 것이 있다.
     saved_encoding: Cell<Encoding>,
+    /// 마지막으로 읽거나 저장했을 때의 디스크 상태. 창이 앞으로 올 때 비교한다.
+    stamp: Cell<Option<Stamp>>,
+    /// 파일이 디스크에서 사라졌다 (저장할 것이 있는 것으로 본다).
+    missing: Cell<bool>,
+    /// 바깥에서 바뀐 파일 대신 이 창의 글을 두기로 했다 (디스크와 다르므로 저장할
+    /// 것이 있는 것으로 본다. 실행 취소로 처음까지 가도).
+    kept_mine: Cell<bool>,
+    /// 바깥 변경을 묻는 중 (경고창 때문에 창이 다시 앞으로 와도 또 묻지 않게).
+    checking: Cell<bool>,
 }
 
 define_class!(
@@ -69,6 +78,12 @@ define_class!(
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
             self.forget();
+        }
+
+        /// 창(탭)이 앞으로 오면 바깥에서 파일을 바꿨는지 본다.
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, _notification: &NSNotification) {
+            self.check_disk();
         }
     }
 
@@ -133,6 +148,10 @@ impl Document {
             path: RefCell::new(None),
             encoding: Cell::new(Encoding::Utf8),
             saved_encoding: Cell::new(Encoding::Utf8),
+            stamp: Cell::new(None),
+            missing: Cell::new(false),
+            kept_mine: Cell::new(false),
+            checking: Cell::new(false),
         };
         let this: Retained<Self> = {
             let this = Self::alloc(mtm).set_ivars(ivars);
@@ -158,8 +177,14 @@ impl Document {
         self.ivars().path.borrow().clone()
     }
 
-    /// 저장하지 않은 변경이 있는지 (글 또는 저장할 인코딩).
-    fn is_dirty(&self) -> bool {
+    /// 저장하지 않은 변경이 있는지 (글, 저장할 인코딩, 사라진 파일).
+    pub fn is_dirty(&self) -> bool {
+        let iv = self.ivars();
+        self.has_edits() || iv.missing.get() || iv.kept_mine.get()
+    }
+
+    /// 이 편집기에서 고친 것이 있는지 (글 또는 저장할 인코딩).
+    fn has_edits(&self) -> bool {
         let iv = self.ivars();
         self.editor().is_modified() || iv.encoding.get() != iv.saved_encoding.get()
     }
@@ -173,6 +198,9 @@ impl Document {
 
     /// 읽은 파일을 이 문서에 넣는다. `path`는 절대 경로.
     pub fn set_loaded(&self, loaded: file::Loaded, path: PathBuf) {
+        self.ivars().stamp.set(Stamp::of(&path).ok());
+        self.ivars().missing.set(false);
+        self.ivars().kept_mine.set(false);
         self.editor().set_buffer(loaded.buffer);
         self.editor().set_syntax(Syntax::for_path(&path));
         self.ivars().path.replace(Some(path));
@@ -252,7 +280,78 @@ impl Document {
         }
     }
 
-    /// 저장한다. 경로가 없거나 `ask_path`면 저장 창을 띄운다. 저장했으면 true.
+    /// 바깥에서 파일을 바꾸거나 지웠는지 본다. 고친 것이 없으면 조용히 다시 읽고,
+    /// 있으면 어느 쪽을 남길지 묻는다. 지워졌으면 알리고 저장할 것이 있는 것으로 둔다.
+    pub fn check_disk(&self) {
+        let iv = self.ivars();
+        let Some(path) = self.path() else {
+            return;
+        };
+        if iv.checking.get() || iv.stamp.get().is_none() {
+            return;
+        }
+        iv.checking.set(true);
+        match Stamp::of(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !iv.missing.replace(true) {
+                    self.update_title();
+                    let message = format!("“{}”이(가) 디스크에서 사라졌습니다.", self.display_name());
+                    let detail = "내용은 편집기에 남아 있습니다. 저장하면 파일을 다시 만듭니다.";
+                    alert(self.mtm(), &message, detail, &["확인"]);
+                }
+            }
+            // 읽을 권한이 없어졌거나 디스크를 뺀 경우 등: 묻지 않는다.
+            Err(_) => {}
+            Ok(now) if Some(now) == iv.stamp.get() && !iv.missing.get() => {}
+            Ok(now) => {
+                // 묻는 동안 다시 묻지 않게 먼저 지금 상태를 기억한다.
+                let before = iv.stamp.replace(Some(now));
+                iv.missing.set(false);
+                let reload = !(self.has_edits() || iv.kept_mine.get()) || {
+                    self.window().makeKeyAndOrderFront(None);
+                    let message =
+                        format!("“{}”이(가) 다른 프로그램에서 바뀌었습니다.", self.display_name());
+                    let detail = "다시 읽으면 이 창에서 저장하지 않은 변경 사항이 사라집니다.";
+                    let choice = alert(self.mtm(), &message, detail, &["다시 읽기", "내 것 유지"]);
+                    choice == NSAlertFirstButtonReturn
+                };
+                if reload {
+                    if !self.reload_from_disk(&path) {
+                        // 못 읽었으면 다음에 창으로 돌아올 때 다시 해 본다.
+                        iv.stamp.set(before);
+                    }
+                } else {
+                    iv.kept_mine.set(true);
+                }
+                self.update_title();
+            }
+        }
+        iv.checking.set(false);
+    }
+
+    /// 디스크 내용으로 바꾼다 (같은 인코딩으로, 안 되면 알아내서). 읽었으면 true.
+    fn reload_from_disk(&self, path: &Path) -> bool {
+        let iv = self.ivars();
+        let loaded = file::load(path, Some(iv.saved_encoding.get()), &CfCodec, &SnapshotMapper)
+            .or_else(|_| file::load(path, None, &CfCodec, &SnapshotMapper));
+        match loaded {
+            Ok(loaded) => {
+                self.editor().reload_buffer(loaded.buffer);
+                iv.encoding.set(loaded.encoding);
+                iv.saved_encoding.set(loaded.encoding);
+                iv.kept_mine.set(false);
+                true
+            }
+            Err(err) => {
+                let message = format!("“{}”을(를) 다시 읽을 수 없습니다.", self.display_name());
+                alert(self.mtm(), &message, &err.to_string(), &["확인"]);
+                false
+            }
+        }
+    }
+
+    /// 저장한다. 경로가 없거나 `ask_path`면 저장 창을 띄운다. 저장했으면 true
+    /// (바깥에서 바뀐 파일을 다시 읽기로 해서 저장할 것이 없어진 때도 true).
     pub fn save(&self, ask_path: bool) -> bool {
         let current = self.path();
         let path = match current {
@@ -262,33 +361,103 @@ impl Document {
                 None => return false,
             },
         };
+        let iv = self.ivars();
+        // 저장하는 동안에는 (경고창이 닫혀 창이 다시 key가 되어도) 바깥 변경을 따로
+        // 묻지 않는다. 같은 변경을 두 번 물어 고친 글을 버리게 될 수 있다.
+        let was_checking = iv.checking.replace(true);
+        let saved = match self.before_write(&path) {
+            BeforeWrite::Write => self.write_to(path),
+            BeforeWrite::Reloaded => true,
+            BeforeWrite::Cancel => false,
+        };
+        iv.checking.set(was_checking);
+        saved
+    }
 
+    /// 저장하려는 파일이 이 창에서 마지막으로 본 뒤 바깥에서 바뀌었는지 본다.
+    /// 다른 파일에 저장하거나, 바뀌지 않았거나, 이미 "내 것 유지"를 골랐으면 그냥 쓴다.
+    /// 이 창에서 고친 것이 없으면 조용히 다시 읽고, 있으면 묻는다.
+    fn before_write(&self, path: &Path) -> BeforeWrite {
+        let iv = self.ivars();
+        if self.path().as_deref() != Some(path) {
+            return BeforeWrite::Write;
+        }
+        let (Some(known), Ok(now)) = (iv.stamp.get(), Stamp::of(path)) else {
+            return BeforeWrite::Write;
+        };
+        if now == known {
+            return BeforeWrite::Write;
+        }
+        // 파일이 (다시) 있으니 사라졌던 표시는 끈다.
+        iv.missing.set(false);
+        let reloaded = |doc: &Self| {
+            iv.stamp.set(Some(now));
+            let result = if doc.reload_from_disk(path) {
+                BeforeWrite::Reloaded
+            } else {
+                iv.stamp.set(Some(known));
+                BeforeWrite::Cancel
+            };
+            doc.update_title();
+            result
+        };
+        if !self.is_dirty() {
+            return reloaded(self);
+        }
+        let message = format!("“{}”이(가) 다른 프로그램에서 바뀌었습니다.", self.display_name());
+        let detail = "덮어쓰면 바깥에서 바꾼 내용이, 다시 읽으면 이 창에서 고친 내용이 사라집니다.";
+        let choice = alert(self.mtm(), &message, detail, &["덮어쓰기", "취소", "다시 읽기"]);
+        if choice == NSAlertFirstButtonReturn {
+            BeforeWrite::Write
+        } else if choice == NSAlertSecondButtonReturn {
+            // 이 창의 글을 둔다: 돌아올 때 또 묻지 않고, 저장할 것이 있는 것으로 둔다.
+            iv.stamp.set(Some(now));
+            iv.kept_mine.set(true);
+            self.update_title();
+            BeforeWrite::Cancel
+        } else {
+            reloaded(self)
+        }
+    }
+
+    /// `path`에 쓴다. 지금 인코딩에 없는 글자가 있으면 UTF-8로 쓸지 묻는다. 썼으면 true.
+    fn write_to(&self, path: PathBuf) -> bool {
+        let iv = self.ivars();
         let editor = self.editor();
-        let encoding = self.ivars().encoding.get();
-        let written = editor.with_editor(|e| file::save(&path, e.buffer(), encoding, &CfCodec));
-        if let Err(err) = written {
-            if file::is_unrepresentable(&err) {
-                let message = format!("{}에 없는 글자가 있어 저장할 수 없습니다.", encoding.name());
-                let detail = "UTF-8로 저장하면 모든 글자를 저장할 수 있습니다.";
-                let choice = alert(self.mtm(), &message, detail, &["UTF-8로 저장", "취소"]);
-                if choice == NSAlertFirstButtonReturn {
-                    self.ivars().encoding.set(Encoding::Utf8);
-                    self.ivars().path.replace(Some(path));
-                    return self.save(false);
+        let mut encoding = iv.encoding.get();
+        loop {
+            let written =
+                editor.with_editor(|e| file::save(&path, e.buffer(), encoding, &CfCodec));
+            match written {
+                Ok(()) => break,
+                Err(err) if file::is_unrepresentable(&err) => {
+                    let message =
+                        format!("{}에 없는 글자가 있어 저장할 수 없습니다.", encoding.name());
+                    let detail = "UTF-8로 저장하면 모든 글자를 저장할 수 있습니다.";
+                    let choice = alert(self.mtm(), &message, detail, &["UTF-8로 저장", "취소"]);
+                    if choice != NSAlertFirstButtonReturn {
+                        return false;
+                    }
+                    encoding = Encoding::Utf8;
+                    iv.encoding.set(encoding);
                 }
-                return false;
+                Err(err) => {
+                    let message = format!("“{}”을(를) 저장할 수 없습니다.", path.display());
+                    alert(self.mtm(), &message, &err.to_string(), &["확인"]);
+                    return false;
+                }
             }
-            let message = format!("“{}”을(를) 저장할 수 없습니다.", path.display());
-            alert(self.mtm(), &message, &err.to_string(), &["확인"]);
-            return false;
         }
         editor.mark_saved();
         let path = std::fs::canonicalize(&path).unwrap_or(path);
+        iv.stamp.set(Stamp::of(&path).ok());
+        iv.missing.set(false);
+        iv.kept_mine.set(false);
         recent_menu::note(&path);
         // 다른 이름으로 저장하면 확장자가 바뀌어 언어가 달라질 수 있다.
-        self.editor().set_syntax(Syntax::for_path(&path));
-        self.ivars().path.replace(Some(path));
-        self.ivars().saved_encoding.set(encoding);
+        editor.set_syntax(Syntax::for_path(&path));
+        iv.path.replace(Some(path));
+        iv.saved_encoding.set(encoding);
         self.update_title();
         true
     }
@@ -315,8 +484,17 @@ impl Document {
         if !self.is_dirty() {
             return true;
         }
-        // 어느 문서를 묻는지 보이게 그 탭을 앞으로.
+        // 어느 문서를 묻는지 보이게 그 탭을 앞으로. 묻는 동안 창이 다시 key가 되어도
+        // 바깥 변경을 따로 묻지 않는다.
         self.window().makeKeyAndOrderFront(None);
+        let iv = self.ivars();
+        let was_checking = iv.checking.replace(true);
+        let keep = self.ask_discard();
+        iv.checking.set(was_checking);
+        keep
+    }
+
+    fn ask_discard(&self) -> bool {
         let message = format!("“{}”의 변경 사항을 저장할까요?", self.display_name());
         let detail = "저장하지 않으면 변경 사항이 사라집니다.";
         let choice = alert(
@@ -349,6 +527,16 @@ impl Document {
             let _ = Retained::autorelease_ptr(doc);
         }
     }
+}
+
+/// 저장 전에 바깥 변경을 본 결과.
+enum BeforeWrite {
+    /// 쓴다.
+    Write,
+    /// 디스크 내용으로 다시 읽었다 (쓸 것이 없다).
+    Reloaded,
+    /// 쓰지 않는다.
+    Cancel,
 }
 
 /// 인코딩 메뉴 항목의 tag → 인코딩.
@@ -411,7 +599,11 @@ pub fn alert(mtm: MainThreadMarker, message: &str, detail: &str, buttons: &[&str
     alert.setMessageText(&NSString::from_str(message));
     alert.setInformativeText(&NSString::from_str(detail));
     for title in buttons {
-        alert.addButtonWithTitle(&NSString::from_str(title));
+        let button = alert.addButtonWithTitle(&NSString::from_str(title));
+        // 영어 "Cancel"이 아니면 AppKit이 Esc를 붙여 주지 않는다.
+        if *title == "취소" {
+            button.setKeyEquivalent(ns_string!("\u{1b}"));
+        }
     }
     alert.runModal()
 }
