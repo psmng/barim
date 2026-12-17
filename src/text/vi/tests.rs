@@ -905,6 +905,38 @@ fn fuzz_keys() {
 }
 
 #[test]
+fn whole_line_selection_from_outside_keeps_next_line() {
+    // 마우스나 메뉴 편집으로 줄 처음부터 다음 줄 처음까지 고른 뒤 d/y.
+    let cases: [(&str, (usize, usize), &str, &str); 6] = [
+        ("aa\nbb\ncc", (0, 6), "d", "cc"),
+        ("aa\nbb\ncc", (6, 0), "d", "cc"),
+        ("aa\nbb\ncc", (0, 3), "d", "bb\ncc"),
+        ("aa\r\nbb\r\ncc", (0, 8), "d", "cc"),
+        ("aa\nbb", (1, 3), "d", "abb"),
+        ("aa\nbb", (2, 4), "d", "aab"),
+    ];
+    for (text, (a, h), keys, want) in cases {
+        let mut t = T::new(text);
+        t.ed.select(a, h);
+        t.vi.sync(&mut t.ed);
+        t.feed(keys);
+        assert_eq!(t.text(), want, "{text:?} {a}..{h}");
+    }
+    let mut t = T::new("aa\nbb\ncc");
+    t.ed.select(0, 6);
+    t.vi.sync(&mut t.ed);
+    t.feed("yGp");
+    assert_eq!(t.text(), "aa\nbb\ncaa\nbb\nc");
+    // 들여쓰기 메뉴 뒤 d (Vj 다음 줄 편집)
+    let mut t = T::new("aa\nbb\ncc");
+    t.feed("Vj");
+    t.ed.indent_lines();
+    t.vi.sync(&mut t.ed);
+    t.feed("d");
+    assert_eq!(t.text(), "cc");
+}
+
+#[test]
 fn substitute_commands() {
     // 이 줄 첫 번째만 / g
     let (text, _) = run("a a a\na a", ":s/a/b/<CR>");

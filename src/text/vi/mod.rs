@@ -292,8 +292,19 @@ impl Vi {
                     // 끌 때 방향이 뒤집혀 끄는 시작점이 따라 움직인다.
                     let buf = ed.buffer();
                     let r = sel.range();
-                    let last = prev_cell(buf, r.end).max(r.start);
-                    let (start, last) = (clamp_normal(buf, r.start), clamp_normal(buf, last));
+                    // 줄 처음에서 끝나는 선택(줄을 통째로 고른 것)은 윗줄 끝(줄바꿈)까지:
+                    // 다음 줄 첫 글자를 넣지 않는다. 줄 끝에서 시작하면 그 줄바꿈부터.
+                    let end_line = line_of(buf, r.end);
+                    let last = if end_line > 0 && r.end == buf.line_start(end_line) {
+                        content(buf, end_line - 1).end
+                    } else {
+                        clamp_normal(buf, prev_cell(buf, r.end).max(r.start))
+                    };
+                    let start = if r.start == content(buf, line_of(buf, r.start)).end {
+                        r.start
+                    } else {
+                        clamp_normal(buf, r.start)
+                    };
                     self.visual = if sel.head >= sel.anchor {
                         (start, last.max(start))
                     } else {

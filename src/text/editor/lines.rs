@@ -743,4 +743,3 @@ mod tests {
         assert_eq!(text(&e), "\r\n");
     }
 }
-
