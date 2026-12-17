@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""barim 앱 아이콘: 흰 노트에 "바림"을 쓴 모양 (1024×1024 PNG). Pillow 필요.
+"""barim 앱 아이콘: 검은 판에 바탕체 "바림"과 옥색 밑줄 커서 (1024×1024 PNG). Pillow 필요.
 
-글씨는 이름처럼 먹색에서 옥색으로 바림(번지듯 옅어짐)된다.
-쓰는 법: python3 scripts/make_icon.py 글꼴.ttf assets/icon.png
-글꼴은 저장소에 넣지 않는다 (예: Google Fonts의 고운바탕 Bold, OFL).
+글씨는 이름처럼 흰색에서 옥색으로 바림(번지듯 옅어짐)된다.
+쓰는 법: python3 scripts/make_icon.py 명조.ttf 고정폭.ttf assets/icon.png
+글꼴은 저장소에 넣지 않는다. 지금 아이콘은 Google Fonts의
+나눔명조 ExtraBold와 JetBrains Mono(가변 글꼴 기본 굵기)로 만들었다 (둘 다 OFL).
 """
 import sys
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -27,7 +28,7 @@ def gradient(w, h, a, b, horizontal):
     return strip.resize((w, h))
 
 
-def main(font_path, out_path, text="바림"):
+def main(serif_path, mono_path, out_path, text="바림"):
     img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
     body = (sc(100), sc(100), sc(924), sc(924))
     radius = sc(185)
@@ -40,39 +41,37 @@ def main(font_path, out_path, text="바림"):
         (body[0], body[1] + sc(12), body[2], body[3] + sc(12)), radius, fill=(0, 0, 0, 80))
     img.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(sc(18))))
 
-    # 종이: 흰 노트, 아래로 아주 살짝 어두워진다
-    paper = gradient(S, S, (253, 252, 248, 255), (238, 236, 228, 255), False)
-    d = ImageDraw.Draw(paper)
-    # 위쪽 띠 (메모장 제본)
-    band_bottom = sc(250)
-    paper.paste(gradient(S, band_bottom, (34, 46, 100, 255), (38, 128, 124, 255), True), (0, 0))
-    # 줄
-    for y in range(330, 900, 78):
-        d.rectangle((0, sc(y), S, sc(y) + sc(4)), fill=(196, 212, 224, 255))
-    # 왼쪽 여백 선
-    d.rectangle((sc(232), band_bottom, sc(238), S), fill=(232, 150, 140, 255))
-    img.paste(paper, (0, 0), mask)
+    # 판: 먹색, 아래로 아주 살짝 더 어두워진다
+    plate = gradient(S, S, (26, 26, 28, 255), (10, 10, 12, 255), False)
+    d = ImageDraw.Draw(plate)
 
-    # 글씨: 먹색 → 옥색 바림
-    # 여백 선 오른쪽 칸 가운데에, 글꼴마다 폭 약 540으로 맞춘다 (높이는 340까지).
-    tm = Image.new("L", (S, S), 0)
-    td = ImageDraw.Draw(tm)
+    # 글씨: 폭 560, 높이 340 안에 맞춘다
+    td = ImageDraw.Draw(Image.new("L", (8, 8)))
     size = sc(300)
-    for _ in range(3):
-        font = ImageFont.truetype(font_path, size)
+    for _ in range(4):
+        font = ImageFont.truetype(serif_path, size)
         box = td.textbbox((0, 0), text, font=font)
         w, h = box[2] - box[0], box[3] - box[1]
-        size = int(size * min(sc(540) / w, sc(340) / h))
-    font = ImageFont.truetype(font_path, size)
+        size = int(size * min(sc(560) / w, sc(340) / h))
+    font = ImageFont.truetype(serif_path, size)
     box = td.textbbox((0, 0), text, font=font)
     w, h = box[2] - box[0], box[3] - box[1]
-    cx, cy = sc(582), sc(590)
-    td.text((cx - w // 2 - box[0], cy - h // 2 - box[1]), text, font=font, fill=255)
-    ink = gradient(S, S, (24, 30, 74, 255), (30, 140, 132, 255), True)
-    img.paste(ink, (0, 0), tm)
+    x, cy = (S - w) // 2 - sc(30), sc(500)  # 커서 자리만큼 왼쪽으로
+    tm = Image.new("L", (S, S), 0)
+    ImageDraw.Draw(tm).text((x - box[0], cy - h // 2 - box[1]), text, font=font, fill=255)
+    plate.paste(gradient(S, S, (245, 244, 238, 255), (120, 220, 200, 255), True), (0, 0), tm)
 
+    # 옥색 밑줄 커서 (글씨 바닥선에 맞춤)
+    cx = x + w + sc(24)
+    d.rectangle((cx, cy + h // 2 - sc(26), cx + sc(90), cy + h // 2), fill=(54, 190, 170, 255))
+
+    # 아래 상태 줄
+    mono = ImageFont.truetype(mono_path, sc(44))
+    d.text((S // 2, sc(800)), "plain text · utf-8", font=mono, fill=(96, 100, 108, 255), anchor="mm")
+
+    img.paste(plate, (0, 0), mask)
     img.resize((1024, 1024), Image.LANCZOS).save(out_path)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])
+    main(sys.argv[1], sys.argv[2], sys.argv[3])
