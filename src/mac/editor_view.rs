@@ -659,7 +659,7 @@ impl EditorView {
         iv.marked.replace(None);
         iv.highlighter.replace(None);
         iv.editor.replace(new_editor(buffer));
-        self.update_ruler_thickness();
+        self.fit_ruler();
         self.set_wrap_width(false);
         if let Some(vi) = iv.vi.borrow_mut().as_mut() {
             *vi = Vi::new();
@@ -706,7 +706,7 @@ impl EditorView {
         iv.content_width
             .set(((width - 2.0 * PAD_X).max(0.0) / old * new + 2.0 * PAD_X).ceil());
         self.grow_width_for_caret_line();
-        self.update_ruler_thickness();
+        self.fit_ruler();
         // 칸 수가 같아도 글자 폭·탭 너비가 바뀌었으니 다시 센다.
         self.set_wrap_width(true);
         self.update_frame_size();
@@ -881,8 +881,20 @@ impl EditorView {
 
     /// 줄 번호 자릿수에 맞춰 눈금자 너비를 정한다 (자릿수가 바뀔 때만 바뀜).
     pub fn update_ruler_thickness(&self) {
+        let iv = self.ivars();
+        // 눈금자가 본문을 가리는 폭이 바뀌었으니 다시 접는다.
+        if self.fit_ruler()
+            && iv.soft_wrap.get()
+            && iv.editor.borrow().wrap().map(Wrap::width) != Some(self.wrap_units())
+        {
+            self.rewrap();
+        }
+    }
+
+    /// 줄 번호 자릿수에 맞춰 눈금자 폭을 바꾼다. 바뀌었으면 true (다시 접지는 않는다).
+    fn fit_ruler(&self) -> bool {
         let Some(ruler) = self.ruler() else {
-            return;
+            return false;
         };
         let iv = self.ivars();
         let digits = iv
@@ -894,15 +906,11 @@ impl EditorView {
             .len()
             .max(2);
         let thickness = (digits as f64 * iv.m().char_width + 2.0 * GUTTER_PAD).ceil();
-        if thickness != ruler.ruleThickness() {
+        let changed = thickness != ruler.ruleThickness();
+        if changed {
             ruler.setRuleThickness(thickness);
-            // 눈금자가 본문을 가리는 폭이 바뀌었으니 다시 접는다.
-            if iv.soft_wrap.get()
-                && iv.editor.borrow().wrap().map(Wrap::width) != Some(self.wrap_units())
-            {
-                self.rewrap();
-            }
         }
+        changed
     }
 
     /// 눈금자(`ruler`)에 보이는 줄의 번호를 오른쪽 정렬로 그린다. 커서 줄은 진하게.

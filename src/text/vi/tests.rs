@@ -1084,6 +1084,13 @@ fn empty_matches_with_word_edges_do_not_hang() {
     assert_eq!(t.cur(), 4);
     t.feed("gg9G");
     assert_eq!(t.cur(), 4);
+    // 끝 빈 줄에 있으면 G는 그 자리: dG yG >G 가 윗줄을 건드리지 않는다
+    let mut t = T::new("a\nb\n");
+    t.feed("jjdG");
+    assert_eq!(t.text(), "a\nb");
+    let mut t = T::new("a\nb\n");
+    t.feed("jj>G");
+    assert_eq!(t.text(), "a\nb\n");
     // 보이는 줄이 문서 끝을 넘어도 (긴 마지막 줄 중간이 맨 위) H M L 은 마지막 줄로
     for key in ["H", "M", "L", "3H", "3L"] {
         let mut t = T::new("a\nlong");

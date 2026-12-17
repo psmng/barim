@@ -1445,8 +1445,10 @@ impl Vi {
                 (r.start + byte_covering(&t, (n - 1) * CELL), Kind::Exclusive)
             }
             Motion::GotoLine | Motion::FirstLine => {
-                // vim처럼 파일 끝 줄바꿈 뒤의 빈 줄은 줄로 치지 않는다.
-                let last = last_real_line(buf);
+                // vim처럼 파일 끝 줄바꿈 뒤의 빈 줄은 줄로 치지 않는다. 단 이미 그
+                // 빈 줄에 있으면 (마우스 등) 거기를 끝으로 본다: dG가 윗줄을 지우지 않게.
+                let real = last_real_line(buf);
+                let last = if line > real { last } else { real };
                 let default = if m == Motion::GotoLine { last } else { 0 };
                 let l = count.map_or(default, |c| c.saturating_sub(1)).min(last);
                 (first_non_blank(buf, l), Kind::Linewise)
