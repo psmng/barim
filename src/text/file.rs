@@ -33,6 +33,44 @@ impl Stamp {
             inode,
         })
     }
+
+    /// 한 줄 글로 (복구 파일에 남긴다).
+    pub fn encode(&self) -> String {
+        let modified = self
+            .modified
+            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or_else(|| "-".to_string(), |d| d.as_nanos().to_string());
+        #[cfg(unix)]
+        let inode = format!(" {} {}", self.inode.0, self.inode.1);
+        #[cfg(not(unix))]
+        let inode = String::new();
+        format!("{} {modified}{inode}", self.len)
+    }
+
+    /// [`Stamp::encode`]의 거꾸로.
+    pub fn decode(text: &str) -> Option<Stamp> {
+        let mut parts = text.split(' ');
+        let len = parts.next()?.parse().ok()?;
+        let modified = match parts.next()? {
+            "-" => None,
+            nanos => {
+                let nanos: u128 = nanos.parse().ok()?;
+                let d = std::time::Duration::new(
+                    u64::try_from(nanos / 1_000_000_000).ok()?,
+                    (nanos % 1_000_000_000) as u32,
+                );
+                Some(std::time::UNIX_EPOCH + d)
+            }
+        };
+        #[cfg(unix)]
+        let inode = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+        Some(Stamp {
+            len,
+            modified,
+            #[cfg(unix)]
+            inode,
+        })
+    }
 }
 
 /// 큰 파일을 복사 없이 여는 방법. 플랫폼이 준다 (맥: APFS 복제본을 메모리에 연결).
@@ -251,6 +289,8 @@ mod tests {
         save(&path, &buf, Encoding::Utf8, &FakeCodec).unwrap();
         let saved = Stamp::of(&path).unwrap();
         assert_eq!(saved, Stamp::of(&path).unwrap());
+        assert_eq!(Stamp::decode(&saved.encode()), Some(saved));
+        assert_eq!(Stamp::decode("12 x 1 2"), None);
         fs::remove_file(&path).unwrap();
         assert_eq!(
             Stamp::of(&path).unwrap_err().kind(),

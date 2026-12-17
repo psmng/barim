@@ -125,8 +125,9 @@ define_class!(
             }
             for doc in document::all() {
                 doc.drop_recovery();
-                doc.wait_writer(std::time::Duration::from_secs(5));
             }
+            // 쓰던 복구 파일이 끝나야 지울 수 있다 (닫은 문서 것까지).
+            document::wait_writers(std::time::Duration::from_secs(10));
         }
 
         /// 다른 앱에서 돌아오면 앞의 문서가 바깥에서 바뀌었는지 본다
@@ -146,7 +147,10 @@ define_class!(
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
             // 수정된 문서마다 묻는다. 하나라도 취소하면 종료하지 않는다.
+            let selection = restore::selection(self.mtm());
             if document::all().iter().all(|doc| doc.confirm_discard()) {
+                // 묻느라 앞으로 꺼낸 탭이 아니라 원래 보던 탭을 기억하도록.
+                restore::reselect(selection);
                 NSApplicationTerminateReply::TerminateNow
             } else {
                 NSApplicationTerminateReply::TerminateCancel
@@ -332,7 +336,11 @@ define_class!(
         /// 파일 > 끝낼 때 열린 파일 기억
         #[unsafe(method(toggleRestoreSession:))]
         fn toggle_restore_session(&self, _sender: Option<&AnyObject>) {
-            prefs::set_restore_session(!prefs::restore_session());
+            let on = !prefs::restore_session();
+            prefs::set_restore_session(on);
+            if !on {
+                restore::forget_session();
+            }
         }
 
         /// 보기 > 탭 너비 > (tag 칸)

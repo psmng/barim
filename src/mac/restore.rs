@@ -7,7 +7,7 @@ use barim::session::{self, TabState, WindowState};
 use barim::text::file;
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, Message};
-use objc2_app_kit::{NSScreen, NSWindow};
+use objc2_app_kit::{NSScreen, NSWindow, NSWindowTabbingMode};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 use super::codec::CfCodec;
@@ -39,8 +39,11 @@ pub fn recover(mtm: MainThreadMarker) -> usize {
     let mut count = 0;
     for file in session::orphans(&dir, session::process_alive) {
         let Ok(recovered) = session::read_recovery(&file) else {
-            // 못 읽는 것은 남겨 두면 켤 때마다 걸리므로 치운다.
-            let _ = std::fs::remove_file(&file);
+            // 못 읽는 것은 켤 때마다 걸리지 않게 옆으로 치우되, 지우지는 않는다
+            // (글이 들어 있을 수 있다).
+            let mut bad = file.clone().into_os_string();
+            bad.push(".bad");
+            let _ = std::fs::rename(&file, bad);
             continue;
         };
         let host = document::current(mtm);
@@ -93,7 +96,7 @@ pub fn save_session() {
         }
         let f = window.frame();
         windows.push(WindowState {
-            frame: [f.origin.x, f.origin.y, f.size.width, f.size.height],
+            frame: [f.origin.x, f.origin.y, f.size.width, f.size.height].map(|v| v.round() as i64),
             tabs,
             selected,
         });
@@ -104,23 +107,59 @@ pub fn save_session() {
     let _ = std::fs::write(file, session::serialize_session(&windows));
 }
 
+/// 지금 탭 묶음마다 앞에 보이는 창과 key 창. 끝낼 때 저장을 묻느라 다른 탭을
+/// 앞으로 꺼내도, 묻기가 끝나면 [`reselect`]로 되돌려 그대로 기억한다.
+pub fn selection(mtm: MainThreadMarker) -> (Vec<Retained<NSWindow>>, Option<Retained<NSWindow>>) {
+    let mut selected = Vec::new();
+    for doc in document::all() {
+        if let Some(w) = doc.window().tabGroup().and_then(|g| g.selectedWindow())
+            && !selected
+                .iter()
+                .any(|s: &Retained<NSWindow>| std::ptr::eq(&**s, &*w))
+        {
+            selected.push(w);
+        }
+    }
+    let key = document::current(mtm).map(|d| d.window().retain());
+    (selected, key)
+}
+
+pub fn reselect((selected, key): (Vec<Retained<NSWindow>>, Option<Retained<NSWindow>>)) {
+    for w in &selected {
+        if let Some(group) = w.tabGroup() {
+            group.setSelectedWindow(Some(w));
+        }
+    }
+    if let Some(key) = key {
+        key.makeKeyAndOrderFront(None);
+    }
+}
+
+/// 남긴 세션을 지운다 (기억하기를 끌 때).
+pub fn forget_session() {
+    if let Some(file) = session_file() {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
 /// 지난번 끝날 때의 창과 탭을 다시 연다. 없어진 파일은 건너뛴다.
 pub fn reopen_session(mtm: MainThreadMarker) {
     let Some(text) = session_file().and_then(|f| std::fs::read_to_string(f).ok()) else {
         return;
     };
     for window in session::parse_session(&text) {
-        let mut host: Option<Retained<Document>> = None;
+        // 새 탭은 바로 앞에 연 탭 뒤에 붙인다 (첫 탭 뒤에 붙이면 순서가 뒤집힌다).
+        let mut last: Option<Retained<Document>> = None;
         let mut selected = None;
         for (i, tab) in window.tabs.iter().enumerate() {
-            let Some(doc) = open_tab(mtm, &tab.path, host.as_deref(), window.frame) else {
+            let Some(doc) = open_tab(mtm, &tab.path, last.as_deref(), window.frame) else {
                 continue;
             };
             doc.editor().set_view_state(tab.caret, tab.top);
             if i == window.selected || selected.is_none() {
                 selected = Some(doc.clone());
             }
-            host.get_or_insert(doc);
+            last = Some(doc);
         }
         if let Some(doc) = selected {
             doc.window().makeKeyAndOrderFront(None);
@@ -134,7 +173,7 @@ fn open_tab(
     mtm: MainThreadMarker,
     path: &Path,
     host: Option<&Document>,
-    frame: [f64; 4],
+    frame: [i64; 4],
 ) -> Option<Retained<Document>> {
     if document::with_path(path).is_some() {
         return None;
@@ -146,14 +185,19 @@ fn open_tab(
             doc.show(Some(host.window()));
         }
         None => {
-            let [x, y, w, h] = frame;
+            let [x, y, w, h] = frame.map(|v| v as f64);
             let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
             let screen = NSScreen::mainScreen(mtm);
             let rect = doc
                 .window()
                 .constrainFrameRect_toScreen(rect, screen.as_deref());
-            doc.window().setFrame_display(rect, false);
+            let window = doc.window();
+            window.setFrame_display(rect, false);
+            // 따로 있던 창은 따로 연다: 자동 탭 모으기가 앞 창에 붙이지 않게
+            // 띄우는 동안만 끈다.
+            window.setTabbingMode(NSWindowTabbingMode::Disallowed);
             doc.show(None);
+            window.setTabbingMode(NSWindowTabbingMode::Preferred);
         }
     }
     // 창 크기가 정해진 뒤에 읽어 넣어야 자동 줄바꿈 폭이 맞는다.

@@ -9,6 +9,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use crate::text::file::Stamp;
+
 const RECOVERY_MAGIC: &str = "barim-recovery 1";
 const SESSION_MAGIC: &str = "barim-session 1";
 
@@ -25,6 +27,9 @@ pub struct Recovery {
     pub path: Option<PathBuf>,
     /// 저장할 인코딩 ([`crate::text::encoding::Encoding::ALL`] 번호).
     pub encoding: usize,
+    /// 글을 마지막으로 읽거나 저장했을 때의 원래 파일 상태. 되살린 뒤 그 사이에
+    /// 파일이 바뀌었는지 알아보는 데 쓴다.
+    pub stamp: Option<Stamp>,
     /// 글 (UTF-8).
     pub text: Vec<u8>,
 }
@@ -40,6 +45,7 @@ pub fn write_recovery<'a>(
     file: &Path,
     path: Option<&Path>,
     encoding: usize,
+    stamp: Option<&Stamp>,
     chunks: impl IntoIterator<Item = &'a [u8]>,
 ) -> io::Result<()> {
     if let Some(dir) = file.parent() {
@@ -55,8 +61,12 @@ pub fn write_recovery<'a>(
             .unwrap_or("");
         write!(
             out,
-            "{RECOVERY_MAGIC}\npath\t{path}\nencoding\t{encoding}\n\n"
+            "{RECOVERY_MAGIC}\npath\t{path}\nencoding\t{encoding}\n"
         )?;
+        if let Some(stamp) = stamp {
+            writeln!(out, "stamp\t{}", stamp.encode())?;
+        }
+        out.write_all(b"\n")?;
         for chunk in chunks {
             out.write_all(chunk)?;
         }
@@ -81,11 +91,13 @@ fn parse_recovery(mut bytes: Vec<u8>) -> Option<Recovery> {
     }
     let mut path = None;
     let mut encoding = 0;
+    let mut stamp = None;
     for line in lines {
         let (key, value) = line.split_once('\t')?;
         match key {
             "path" if !value.is_empty() => path = Some(PathBuf::from(value)),
             "encoding" => encoding = value.parse().ok()?,
+            "stamp" => stamp = Stamp::decode(value),
             _ => {}
         }
     }
@@ -94,6 +106,7 @@ fn parse_recovery(mut bytes: Vec<u8>) -> Option<Recovery> {
     Some(Recovery {
         path,
         encoding,
+        stamp,
         text,
     })
 }
@@ -165,8 +178,8 @@ pub fn process_alive(pid: u32) -> bool {
 /// 끝날 때 열려 있던 창 하나 (탭 묶음).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowState {
-    /// 화면 좌표 (x, y, 폭, 높이).
-    pub frame: [f64; 4],
+    /// 화면 좌표 (x, y, 폭, 높이), 포인트 단위 정수 (실수 글 변환 코드를 넣지 않으려고).
+    pub frame: [i64; 4],
     pub tabs: Vec<TabState>,
     /// 보이던 탭 번호.
     pub selected: usize,
@@ -216,7 +229,7 @@ pub fn parse_session(text: &str) -> Vec<WindowState> {
         let mut fields = line.splitn(4, '\t');
         match fields.next() {
             Some("window") => {
-                let nums: Vec<f64> = line
+                let nums: Vec<i64> = line
                     .split('\t')
                     .skip(1)
                     .filter_map(|f| f.parse().ok())
@@ -225,7 +238,7 @@ pub fn parse_session(text: &str) -> Vec<WindowState> {
                     windows.push(WindowState {
                         frame: [x, y, w, h],
                         tabs: Vec::new(),
-                        selected: selected as usize,
+                        selected: usize::try_from(selected).unwrap_or(0),
                     });
                 }
             }
@@ -275,15 +288,24 @@ mod tests {
         let file = dir.join(recovery_name(42, 3));
         let text = "첫 줄\n\n둘째 줄 (빈 줄 뒤)\n";
         let (a, b) = text.as_bytes().split_at(5);
-        write_recovery(&file, Some(Path::new("/tmp/가 나.txt")), 2, [a, b]).unwrap();
+        let stamp = Stamp::of(&dir).unwrap();
+        write_recovery(
+            &file,
+            Some(Path::new("/tmp/가 나.txt")),
+            2,
+            Some(&stamp),
+            [a, b],
+        )
+        .unwrap();
         let got = read_recovery(&file).unwrap();
         assert_eq!(got.path.as_deref(), Some(Path::new("/tmp/가 나.txt")));
         assert_eq!(got.encoding, 2);
+        assert_eq!(got.stamp, Some(stamp));
         assert_eq!(got.text, text.as_bytes());
         // 새 문서, 빈 글, 줄바꿈이 든 경로
-        write_recovery(&file, Some(Path::new("/a\nb")), 0, []).unwrap();
+        write_recovery(&file, Some(Path::new("/a\nb")), 0, None, []).unwrap();
         let got = read_recovery(&file).unwrap();
-        assert_eq!((got.path, got.text.len()), (None, 0));
+        assert_eq!((got.path, got.stamp, got.text.len()), (None, None, 0));
         assert!(!file.with_extension("tmp").exists());
         fs::write(&file, "아무 글").unwrap();
         assert!(read_recovery(&file).is_err());
@@ -315,7 +337,7 @@ mod tests {
     fn session_round_trip() {
         let windows = vec![
             WindowState {
-                frame: [10.0, 20.5, 900.0, 640.0],
+                frame: [10, -20, 900, 640],
                 tabs: vec![
                     TabState {
                         path: PathBuf::from("/a/b c.txt"),
@@ -331,7 +353,7 @@ mod tests {
                 selected: 1,
             },
             WindowState {
-                frame: [0.0, 0.0, 1.0, 1.0],
+                frame: [0, 0, 1, 1],
                 tabs: vec![TabState {
                     path: PathBuf::from("/bad\npath"),
                     caret: 0,

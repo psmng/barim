@@ -6,7 +6,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use barim::session;
@@ -65,8 +65,8 @@ pub struct Ivars {
     checking: Cell<bool>,
     /// 이 앱 안에서의 문서 번호 (복구 파일 이름).
     id: u64,
-    /// 복구 파일에 마지막으로 쓴 문서 판 (`Buffer::rev`). 파일이 없으면 None.
-    snap: Cell<Option<u64>>,
+    /// 복구 파일에 마지막으로 쓴 (문서 판 `Buffer::rev`, 인코딩 번호). 없으면 None.
+    snap: Cell<Option<(u64, usize)>>,
     /// 복구 파일을 마지막으로 쓰기 시작한 때.
     snap_at: Cell<Option<Instant>>,
     /// 복구 파일을 쓰는 뒤쪽 스레드와 나누는 상태.
@@ -88,6 +88,25 @@ const SNAPSHOT_BYTES_PER_SEC: f64 = 8e6;
 
 thread_local! {
     static NEXT_ID: Cell<u64> = const { Cell::new(1) };
+}
+
+/// 복구 파일을 쓰고 있는 스레드 수 (닫은 문서 것도). 끝낼 때 다 쓸 때까지 기다린다.
+static WRITING: AtomicUsize = AtomicUsize::new(0);
+
+/// 쓰고 있는 복구 파일이 다 끝날 때까지 (최대 `limit`) 기다린다.
+pub fn wait_writers(limit: std::time::Duration) {
+    let start = Instant::now();
+    while WRITING.load(Ordering::SeqCst) > 0 && start.elapsed() < limit {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// `Encoding::ALL` 안의 번호 (복구 파일에 남긴다).
+fn encoding_index(encoding: Encoding) -> usize {
+    Encoding::ALL
+        .iter()
+        .position(|&e| e == encoding)
+        .unwrap_or(0)
 }
 
 define_class!(
@@ -583,10 +602,12 @@ impl Document {
         let (rev, len) = self
             .editor()
             .with_editor(|e| (e.buffer().rev(), e.buffer().len()));
-        if iv.snap.get() == Some(rev) {
+        let encoding = encoding_index(iv.encoding.get());
+        if iv.snap.get() == Some((rev, encoding)) {
             return;
         }
-        let wait = (len as f64 / SNAPSHOT_BYTES_PER_SEC).max(SNAPSHOT_MIN_SECS);
+        // 타이머가 조금 일찍 와도 한 번 건너뛰지 않게 1초 여유를 둔다.
+        let wait = (len as f64 / SNAPSHOT_BYTES_PER_SEC).max(SNAPSHOT_MIN_SECS) - 1.0;
         if iv
             .snap_at
             .get()
@@ -605,22 +626,28 @@ impl Document {
             bytes
         });
         let path = self.path();
-        let encoding = Encoding::ALL
-            .iter()
-            .position(|&e| e == iv.encoding.get())
-            .unwrap_or(0);
+        // 원래 파일을 마지막으로 본 상태. 되살린 뒤 그 사이에 바뀌었는지 알아볼 때 쓴다.
+        let stamp = iv.stamp.get();
         let writer = iv.writer.clone();
         writer.busy.store(true, Ordering::SeqCst);
         writer.discard.store(false, Ordering::SeqCst);
-        iv.snap.set(Some(rev));
+        WRITING.fetch_add(1, Ordering::SeqCst);
+        iv.snap.set(Some((rev, encoding)));
         iv.snap_at.set(Some(Instant::now()));
         std::thread::spawn(move || {
-            let _ = session::write_recovery(&file, path.as_deref(), encoding, [bytes.as_slice()]);
+            let _ = session::write_recovery(
+                &file,
+                path.as_deref(),
+                encoding,
+                stamp.as_ref(),
+                [bytes.as_slice()],
+            );
             // 쓰는 사이에 저장했거나 닫았으면 방금 쓴 것도 지운다.
             if writer.discard.load(Ordering::SeqCst) {
                 let _ = std::fs::remove_file(&file);
             }
             writer.busy.store(false, Ordering::SeqCst);
+            WRITING.fetch_sub(1, Ordering::SeqCst);
         });
     }
 
@@ -632,14 +659,6 @@ impl Document {
         iv.writer.discard.store(true, Ordering::SeqCst);
         if let Some(file) = restore::recovery_file(iv.id) {
             let _ = std::fs::remove_file(file);
-        }
-    }
-
-    /// 복구 파일을 쓰는 중이면 끝날 때까지 (최대 `limit`) 기다린다. 끝낼 때 쓴다.
-    pub fn wait_writer(&self, limit: std::time::Duration) {
-        let start = Instant::now();
-        while self.ivars().writer.busy.load(Ordering::SeqCst) && start.elapsed() < limit {
-            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 
@@ -657,7 +676,11 @@ impl Document {
         self.editor().mark_unsaved();
         if let Some(path) = &recovered.path {
             self.editor().set_syntax(Syntax::for_path(path));
-            iv.stamp.set(Stamp::of(path).ok());
+            // 꺼지기 전에 본 파일 상태와 비교해야, 그 뒤에 다른 프로그램이 쓴 것을 ⌘S가
+            // 묻지 않고 덮어쓰지 않는다. 기록이 없으면 바뀐 것으로 본다.
+            iv.stamp
+                .set(recovered.stamp.or_else(|| Stamp::decode("0 - 0 0")));
+            iv.missing.set(!path.exists());
         }
         iv.path.replace(recovered.path);
         iv.encoding.set(encoding);
@@ -665,7 +688,7 @@ impl Document {
         if let Some(file) = restore::recovery_file(iv.id)
             && std::fs::rename(from, &file).is_ok()
         {
-            iv.snap.set(Some(rev));
+            iv.snap.set(Some((rev, encoding_index(encoding))));
             iv.snap_at.set(Some(Instant::now()));
         }
         self.update_title();
